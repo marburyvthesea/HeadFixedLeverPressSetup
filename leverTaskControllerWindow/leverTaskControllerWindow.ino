@@ -30,6 +30,20 @@
     RAM is volatile: resetting/powering off the board loses retained data.
     Legacy IMMEDIATE/OMISSION and OFF task behavior are unchanged.
 
+  GUI hardware checks (stopped only, same firmware):
+    GET_CAPABILITIES -> CAPABILITIES,GUI1,<solenoidMs>
+    GET_LEVERS -> LEVERS,<state1>,<state2>,<no1>,<nc1>,<no2>,<nc2>,<prime>,<solenoidMs>
+      Nine tokens; states RELEASED/PRESSED/INVALID, contacts 1=closed to GND.
+      These are instantaneous GPIO readings for wiring checks, not task events.
+    SET_PRIME,ON / OFF -> ACK_PRIME,ON / OFF
+      ON opens the manual valve without counting a reward; repeat ON within
+      2000 ms to renew the hold. STOP or watchdog expiry closes it immediately.
+      START rejects while priming. Hardware commands never run during tasks.
+    SET_PRESS_LOG,EVENTS -> ACK_PRESS_LOG,EVENTS (OMISSION only)
+      Opt-in OMISSION_PRESS,<trial>,<leverId>,<ArduinoMs> for every in-interval
+      press, before the legacy selected-lever reset messages. OFF or SET_TASK
+      disables these events. TRIAL/WINDOW BATCH records are unchanged.
+
   Configure while stopped:
     SET_TASK,IMMEDIATE / TRIAL / WINDOW / OMISSION -> ACK_TASK,<task>
     SET_ACTIVE,BOTH / LEVER1 / LEVER2 -> ACK_ACTIVE,<selection>
@@ -87,6 +101,7 @@ const byte solenoidPin = 7;
 const unsigned long debounceMs = 10;
 const unsigned long solenoidMs = 325; // Rig setting supplied by the user.
 const unsigned long valveClosedGapMs = 50;
+const unsigned long primeWatchdogMs = 2000;
 
 enum TaskMode { IMMEDIATE, TRIAL, WINDOW, OMISSION };
 enum TrialState {
@@ -118,6 +133,9 @@ TrialState trialState = NO_TRIAL;
 byte activeLever = 0; // 0=BOTH, 1=LEVER1, 2=LEVER2
 bool sessionActive = false, stopPending = false;
 bool valveActive = false, valveGapActive = false;
+bool primeActive = false;
+unsigned long primeRenewedAt = 0;
+bool omissionPressEvents = false;
 unsigned long valveStartedAt = 0, valveClosedAt = 0;
 unsigned long trialWindowMs = 15000, trialPauseMs = 1000;
 unsigned long buzzerMs = 500, buzzerHz = 4000;
@@ -253,6 +271,37 @@ bool isActiveLever(byte id) {
   return activeLever == 0 || activeLever == id;
 }
 
+void closePriming() {
+  primeActive = false;
+  // A manual OFF/STOP must not truncate a task reward pulse.
+  if (!valveActive) digitalWrite(solenoidPin, LOW);
+}
+
+void servicePriming(unsigned long nowMs) {
+  if (primeActive && nowMs - primeRenewedAt >= primeWatchdogMs) closePriming();
+}
+
+const char *contactState(bool noClosed, bool ncClosed) {
+  if (noClosed && !ncClosed) return "PRESSED";
+  if (!noClosed && ncClosed) return "RELEASED";
+  return "INVALID";
+}
+
+void printLevers() {
+  bool no1 = digitalRead(lever1.noPin) == LOW;
+  bool nc1 = digitalRead(lever1.ncPin) == LOW;
+  bool no2 = digitalRead(lever2.noPin) == LOW;
+  bool nc2 = digitalRead(lever2.ncPin) == LOW;
+  Serial.print(F("LEVERS,")); Serial.print(contactState(no1, nc1));
+  Serial.print(','); Serial.print(contactState(no2, nc2));
+  Serial.print(','); Serial.print(no1 ? 1 : 0);
+  Serial.print(','); Serial.print(nc1 ? 1 : 0);
+  Serial.print(','); Serial.print(no2 ? 1 : 0);
+  Serial.print(','); Serial.print(nc2 ? 1 : 0);
+  Serial.print(','); Serial.print(primeActive ? 1 : 0);
+  Serial.print(','); Serial.println(solenoidMs);
+}
+
 void startWater() {
   digitalWrite(solenoidPin, HIGH);
   valveStartedAt = millis();
@@ -304,6 +353,7 @@ void finishStopIfReady() {
 }
 
 void requestStop() {
+  closePriming();
   sessionActive = false;
   noTone(buzzerPin);
   if (trialState == TRIAL_RUNNING) {
@@ -410,6 +460,11 @@ void handlePress(byte id, unsigned long nowMs) {
     if (trialState != TRIAL_RUNNING) return;
     if (id == 1) trialLever1++; else trialLever2++;
     if (taskMode == OMISSION) {
+      if (omissionPressEvents) {
+        Serial.print(F("OMISSION_PRESS,")); Serial.print(trialNumber);
+        Serial.print(','); Serial.print(id);
+        Serial.print(','); Serial.println(nowMs);
+      }
       if (!isActiveLever(id)) return;
       trialActivePresses++;
       noTone(buzzerPin);
@@ -584,6 +639,31 @@ void handleCommand() {
   if (strcmp(commandBuffer, "STOP") == 0) {
     requestStop(); return;
   }
+  if (strcmp(commandBuffer, "GET_CAPABILITIES") == 0 ||
+      strcmp(commandBuffer, "GET_LEVERS") == 0 ||
+      strncmp(commandBuffer, "SET_PRIME,", 10) == 0) {
+    if (sessionActive || stopPending || valveActive || queueCount != 0) {
+      Serial.println(F("ERROR,HARDWARE_BUSY")); return;
+    }
+    if (strcmp(commandBuffer, "GET_CAPABILITIES") == 0) {
+      Serial.print(F("CAPABILITIES,GUI1,")); Serial.println(solenoidMs);
+    } else if (strcmp(commandBuffer, "GET_LEVERS") == 0) {
+      printLevers();
+    } else if (strcmp(commandBuffer, "SET_PRIME,OFF") == 0) {
+      closePriming(); Serial.println(F("ACK_PRIME,OFF"));
+    } else if (strcmp(commandBuffer, "SET_PRIME,ON") == 0) {
+      if (batchSnapshot.valid && !batchSnapshot.acknowledged) {
+        Serial.println(F("ERROR,DATA_PENDING")); return;
+      }
+      // Finish the first reply before opening the valve: a driver failure
+      // during that ACK must leave a previously closed valve closed. Renewed
+      // holds and the watchdog still require normal loop/driver progress.
+      Serial.println(F("ACK_PRIME,ON"));
+      primeActive = true; primeRenewedAt = millis();
+      digitalWrite(solenoidPin, HIGH);
+    } else Serial.println(F("ERROR,INVALID_PRIME"));
+    return;
+  }
   if (strcmp(commandBuffer, "GET_BATCH") == 0) {
     if (batchLogging && sessionActive && continueRequested) {
       // ACK_CONTINUE precedes the configured pause. This pull is for the
@@ -659,11 +739,17 @@ void handleCommand() {
       if (taskMode != TRIAL && taskMode != WINDOW) {
         Serial.println(F("ERROR,BATCH_REQUIRES_TRIAL")); return;
       }
-      batchLogging = true;
+      batchLogging = true; omissionPressEvents = false;
       Serial.print(F("ACK_PRESS_LOG,BATCH,")); Serial.print(batchCapacity);
       Serial.print(','); Serial.println(solenoidMs);
+    } else if (strcmp(value, "EVENTS") == 0) {
+      if (taskMode != OMISSION) {
+        Serial.println(F("ERROR,EVENTS_REQUIRES_OMISSION")); return;
+      }
+      omissionPressEvents = true; batchLogging = false;
+      Serial.println(F("ACK_PRESS_LOG,EVENTS"));
     } else if (strcmp(value, "OFF") == 0) {
-      batchLogging = false;
+      batchLogging = false; omissionPressEvents = false;
       Serial.println(F("ACK_PRESS_LOG,OFF"));
     } else Serial.println(F("ERROR,USE_BATCH_MODE"));
   } else if (strncmp(commandBuffer, "SET_TASK,", 9) == 0) {
@@ -673,7 +759,7 @@ void handleCommand() {
     else if (strcmp(value, "WINDOW") == 0) taskMode = WINDOW;
     else if (strcmp(value, "OMISSION") == 0) taskMode = OMISSION;
     else { Serial.println(F("ERROR,INVALID_TASK")); return; }
-    batchLogging = false; // Legacy scripts do not request the optional protocol.
+    batchLogging = false; omissionPressEvents = false; // Optional logs require explicit opt-in.
     Serial.print(F("ACK_TASK,")); Serial.println(value);
   } else if (strncmp(commandBuffer, "SET_ACTIVE,", 11) == 0) {
     const char *value = commandBuffer + 11;
@@ -726,6 +812,7 @@ void handleCommand() {
       if (i < 4) Serial.print(','); else Serial.println();
     }
   } else if (strcmp(commandBuffer, "START") == 0) {
+    if (primeActive) { Serial.println(F("ERROR,PRIME_ACTIVE")); return; }
     if (batchSnapshot.valid && !batchSnapshot.acknowledged) {
       Serial.println(F("ERROR,DATA_PENDING")); return;
     }
@@ -793,6 +880,7 @@ void setup() {
 }
 
 void loop() {
+  servicePriming(millis());
   serviceWater(millis());
   readCommands();
   unsigned long nowMs = millis();

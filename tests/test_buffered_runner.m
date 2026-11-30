@@ -3,11 +3,13 @@ function test_buffered_runner
 % MATLAB only: addpath('tests'); test_buffered_runner
 % The factory is materialized in a temporary directory, never placed on the
 % repository MATLAB path, so adding tests to the path cannot shadow serialport.
-    checkRun("");
-    checkRun("GET_COUNTS");
+    checkRun("","");
+    checkRun("GET_COUNTS","");
+    checkRun("","AFTER_START");
+    checkRun("","BEFORE_START");
     fprintf('Actual buffered runner accumulation/checkpoint/error-cleanup checks passed.\n');
 end
-function checkRun(failureCommand)
+function checkRun(failureCommand,stopAt)
     global LEVER_BATCH_TEST_CONTROLLER LEVER_BATCH_TEST_LOG
     root = fileparts(fileparts(mfilename('fullpath')));
     fixture = tempname; mkdir(fixture);
@@ -38,6 +40,9 @@ function checkRun(failureCommand)
         'showVideoPreview',false,'videoAdaptor',"unused",'videoDevice',1, ...
         'videoFormat',"unused",'cameraFrameRate',"",'savedVideoFrameRate',113, ...
         'maxWaterDeliveries',2);
+    requestedStop = false;
+    settings.ShouldStopFcn = @shouldStop;
+    settings.StatusFcn = @recordStatus;
     lastwarn('');
     transcript = evalc('[results,events,session] = runBufferedLeverSession(settings);');
     [warningText,~] = lastwarn;
@@ -47,14 +52,25 @@ function checkRun(failureCommand)
         'Cleanup accessed an already-destroyed workspace.');
     assert(~any(contains(lower(string(warningText)),forbidden)));
     assert(LEVER_BATCH_TEST_LOG.SerialDeleted,'Session serial object was not released.');
-    assert(LEVER_BATCH_TEST_LOG.StopCommands>=2,'Session did not stop during cleanup.');
-    if failureCommand==""
+    assert(LEVER_BATCH_TEST_LOG.StopCommands>=1,'Session did not connect stopped.');
+    saved = load(session.MatFile);
+    assert(~isfield(saved.settings,'ShouldStopFcn') && ~isfield(saved.settings,'StatusFcn'));
+    assert(~isfield(saved.session.Settings,'ShouldStopFcn') && ~isfield(saved.session.Settings,'StatusFcn'));
+    if stopAt=="BEFORE_START"
+        assert(session.StopReason=="User stop" && strlength(session.Error)==0);
+        assert(~any(LEVER_BATCH_TEST_LOG.Commands=="START") && isempty(results));
+        assert(isempty(LEVER_BATCH_TEST_LOG.AcknowledgedTrials));
+    elseif stopAt=="AFTER_START"
+        assert(session.StopReason=="User stop" && strlength(session.Error)==0);
+        assert(height(results)==1 && height(events)==2);
+        assert(isequal(LEVER_BATCH_TEST_LOG.AcknowledgedTrials,1));
+        assert(~any(startsWith(LEVER_BATCH_TEST_LOG.Commands,"CONTINUE")));
+    elseif failureCommand==""
         assert(strlength(session.Error)==0,'Actual runner failed: %s',session.Error);
         assert(height(results)==2 && height(events)==4);
         assert(isequal(LEVER_BATCH_TEST_LOG.AcknowledgedTrials,[1;2]));
         assert(isequal(LEVER_BATCH_TEST_LOG.CheckpointRows,[1;2]));
         assert(isequal(LEVER_BATCH_TEST_LOG.CheckpointPressRows,[2;4]));
-        saved = load(session.MatFile);
         assert(numel(saved.trialBatches)==2 && numel(saved.trialInfo)==2);
         assert(saved.stopAcknowledged && saved.session.StopAcknowledged);
         fprintf('Two-trial actual-runner test passed.\n');
@@ -65,6 +81,16 @@ function checkRun(failureCommand)
         assert(~any(startsWith(LEVER_BATCH_TEST_LOG.Commands,"CONTINUE")), ...
             'Runner continued after a failed readout.');
         fprintf('Injected partial-readout/no-ACK/cleanup test passed.\n');
+    end
+    function yes = shouldStop()
+        yes = requestedStop;
+    end
+    function recordStatus(message)
+        if stopAt=="BEFORE_START" && startsWith(message,"Connecting")
+            requestedStop = true;
+        elseif stopAt=="AFTER_START" && startsWith(message,"Trial 1: recording")
+            requestedStop = true;
+        end
     end
 end
 function releaseFixture(oldPath,fixture)

@@ -1,6 +1,15 @@
 function [results,pressEvents,session] = runBufferedLeverSession(settings)
 % BATCH transport: one requested reply at a time, only after hardware is quiet.
 % Do not mix this runner with the live-stream or generic TX-queue firmware.
+control = struct('ShouldStopFcn',[],'StatusFcn',[]);
+for callbackName = ["ShouldStopFcn","StatusFcn"]
+    if isfield(settings,callbackName)
+        callback = settings.(callbackName);
+        assert(isempty(callback) || isa(callback,'function_handle'),'Invalid session callback.');
+        control.(callbackName) = callback;
+        settings = rmfield(settings,callbackName);
+    end
+end
 settings = validateSettings(settings);
 s = []; vid = []; writer = []; rx = ''; serialLog = -1;
 resources = containers.Map('KeyType','char','ValueType','any');
@@ -33,6 +42,7 @@ try
     end
     pause(2); flush(s); rx = '';
     fprintf("Connecting to Arduino (STOP only)...\n");
+    reportStatus("Connecting to Arduino; rewards disabled.");
     connectClock = tic; connected = false;
     while toc(connectClock)<settings.readyTimeout
         writeline(s,"STOP");
@@ -61,6 +71,7 @@ try
             acknowledge(header.Trial); % Only after recovery MAT is on disk.
             session.RecoveredFiles(end+1,1) = string(recoveryFile);
             fprintf('Recovered retained device trial to %s\n',recoveryFile);
+            reportStatus("Recovered retained trial: "+string(recoveryFile));
         end
     elseif pending(1)~="BATCH_EMPTY"
         error('Unexpected initial batch response.');
@@ -100,12 +111,14 @@ try
         end
         if settings.showVideoPreview, preview(vid); end
     end
+    if userStopped(), error('LeverBatch:Cancelled','Session cancelled before START.'); end
     session.Start = datetime('now'); sessionClock = tic;
     stopAcknowledged = false;
     request("START","ACK_START",settings.ackTimeout,"ACK_START");
     expectedTrial = 1;
     while true
         fprintf('Trial %d requested; board is capturing silently.\n',expectedTrial);
+        reportStatus(sprintf('Trial %d: recording press times on Arduino.',expectedTrial));
         [header,stopped] = awaitBatch(expectedTrial);
         if isempty(header), break; end
         snapshot = fetchBatch(header);
@@ -152,6 +165,8 @@ try
         checkpoint();
         acknowledge(snapshot.Trial);
         session.AcknowledgedTrials(end+1,1) = snapshot.Trial;
+        reportStatus(sprintf('Trial %d saved: %d presses, reward=%d, dropped=%d.', ...
+            snapshot.Trial,row.PressCount,row.WaterDelivered,row.DroppedPresses));
         fprintf('Trial %d: presses=%d, eligible=%d, reward=%d, saved=%d, dropped=%d.\n', ...
             snapshot.Trial,row.PressCount,row.ActivePresses,row.WaterDelivered, ...
             row.CapturedPresses,row.DroppedPresses);
@@ -163,6 +178,9 @@ try
             if strlength(session.StopReason)==0, session.StopReason = "Trial aborted"; end
             stopController(); break;
         end
+        if userStopped()
+            session.StopReason = "User stop"; stopController(); break;
+        end
         if expired()
             session.StopReason = "Session time limit"; stopController(); break;
         end
@@ -173,11 +191,15 @@ try
         expectedTrial = snapshot.Trial+1;
     end
 catch err
-    session.Error = string(err.message);
-    session.ErrorIdentifier = string(err.identifier);
-    session.ErrorReport = string(getReport(err,'extended','hyperlinks','off'));
-    if strlength(session.StopReason)==0, session.StopReason = "Error"; end
-    warning('LeverBatch:SessionError','%s. Device data is not silently discarded.',err.message);
+    if strcmp(err.identifier,'LeverBatch:Cancelled')
+        session.StopReason = "User stop";
+    else
+        session.Error = string(err.message);
+        session.ErrorIdentifier = string(err.identifier);
+        session.ErrorReport = string(getReport(err,'extended','hyperlinks','off'));
+        if strlength(session.StopReason)==0, session.StopReason = "Error"; end
+        warning('LeverBatch:SessionError','%s. Device data is not silently discarded.',err.message);
+    end
 end
 release();
 clear cleanup; % Retire the idempotent guard while this workspace is still alive.
@@ -185,15 +207,34 @@ session.End = datetime('now'); session.StopAcknowledged = stopAcknowledged;
 session.SerialBytes = logBytes; session.SerialLines = logLines;
 try
     checkpoint();
-    writetable(results,fullfile(folder,settings.outFileBase+"_trials.csv"));
-    writetable(pressEvents,fullfile(folder,settings.outFileBase+"_presses.csv"));
+    if width(results)>0, writetable(results,fullfile(folder,settings.outFileBase+"_trials.csv")); end
+    if width(pressEvents)>0, writetable(pressEvents,fullfile(folder,settings.outFileBase+"_presses.csv")); end
 catch exportError
     session.Error = session.Error+" Export: "+string(exportError.message);
     warning('LeverBatch:Export','Export failed: %s. Do not clear retained device data.',exportError.message);
 end
 fprintf('Session output: %s\n',folder);
 if strlength(session.Error)>0, fprintf('Session error: %s\n',session.Error); end
+reportStatus("Session stopped. Output: "+string(folder));
 
+    function yes = userStopped()
+        yes = false;
+        if ~isempty(control.ShouldStopFcn)
+            value = control.ShouldStopFcn();
+            assert(isscalar(value) && (islogical(value) || isnumeric(value)) && ...
+                ismember(value,[0 1]),'Stop callback must return true or false.');
+            yes = logical(value);
+        end
+    end
+    function reportStatus(message)
+        if isempty(control.StatusFcn), return; end
+        try
+            control.StatusFcn(string(message));
+        catch callbackError
+            warning('LeverBatch:StatusCallback','Status display failed: %s',callbackError.message);
+            control.StatusFcn = [];
+        end
+    end
     function yes = expired()
         yes = ~isempty(sessionClock) && toc(sessionClock)>=settings.sessionMinutes*60;
     end
@@ -205,8 +246,10 @@ if strlength(session.Error)>0, fprintf('Session error: %s\n',session.Error); end
             session.DeviceSolenoidMs/1000+settings.serialStallGraceSeconds;
         while true
             drawnow limitrate;
-            if isempty(stopTimer) && expired()
-                session.StopReason = "Session time limit";
+            requestedStop = userStopped();
+            if isempty(stopTimer) && (requestedStop || expired())
+                if requestedStop, session.StopReason = "User stop";
+                else, session.StopReason = "Session time limit"; end
                 writeline(s,"STOP"); stopTimer = tic; stopped = true;
             end
             if isempty(stopTimer) && toc(timer)>budget
@@ -293,6 +336,7 @@ if strlength(session.Error)>0, fprintf('Session error: %s\n',session.Error); end
     function tokens = waitReply(prefix,timeout,allowReady)
         timer = tic;
         while toc(timer)<timeout
+            drawnow limitrate;
             line = receive();
             if line=="", pause(0.001); continue; end
             tokens = split(line,",");

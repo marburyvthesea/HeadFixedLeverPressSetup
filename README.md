@@ -1,35 +1,27 @@
-# Experimental buffered lever sessions
+# Lever tasks with hardware checks and a MATLAB GUI
 
-This branch provides a trial-buffered alternative for individual press timing.
-It does not replace main. See [BATCH_LOGGING.md](BATCH_LOGGING.md) for protocol,
-installation, limits, recovery behavior and verification status.
+This feature adds a task dropdown and hardware checks to the working buffered
+lever controller. Run `leverTaskGUI` after uploading this branch's unified
+`leverTaskControllerWindow/leverTaskControllerWindow.ino`.
 
-The Arduino stores both levers' in-trial press times in RAM and sends no USB
-messages during a timed BATCH trial or its reward pulse. MATLAB retrieves small
-pages after the pulse ends, validates/saves a MAT checkpoint, then acknowledges
-the data before requesting the next trial. The same unified .ino still supports
-IMMEDIATE, TRIAL, WINDOW and OMISSION; BATCH capture applies to TRIAL/WINDOW.
+The initial screen shows both lever states and NO/NC contacts, optional state
+printing, a solenoid priming toggle, and a live-video toggle. Select immediate
+reward, full-trial response, random active window, or omission to show its inputs.
+The GUI and click-through scripts use the same session functions and one sketch.
 
-Run either `runBuzzerLeverSessionVideoRecord_unified.m` or
-`runRandomActiveWindowLeverSession.m` with `runBufferedLeverSession.m` and
-`decodeBufferedLeverTrial.m` alongside/on the MATLAB path. Upload the matching
-`leverTaskControllerWindow/leverTaskControllerWindow.ino` from this branch.
-Click through USER SETTINGS, VIDEO SETTINGS and RUN SESSION.
+See [GUI.md](GUI.md) for installation in a separate worktree, calibration,
+controls, saved press timestamps, recovery and testing. The working
+`experiment/buffered-trial-logging` branch is kept intact.
 
-Important differences: up to 1,024 in-trial presses per trial; no intertrial
-press timestamps; readout can extend the intertrial gap. The supplied firmware
-retains the 325 ms pulse from the uploaded rig sketch. MAT files retain the
-per-press timestamps, trial summaries, raw batches and explicit loss/status data.
+Full-trial and random-window sessions retain buffered press timing and saving
+before acknowledgment. Immediate and omission sessions save individual Arduino
+press timestamps through their event protocols. The original omission reset
+contingency is preserved. [BATCH_LOGGING.md](BATCH_LOGGING.md) describes the
+buffered protocol in detail.
 
-Use a separate Git worktree to keep your working scripts and calibration edits
-intact. No reset, stash pop, or replacement of main is needed:
+Keep your local COM/camera/output settings and calibrated valve pulse. The
+repository sketch retains 325 ms; use your rig's actual calibrated value before
+uploading. Manual priming is separate from counted session water deliveries.
 
-```sh
-git fetch origin
-git worktree add -b test-buffered ../LeverPress-buffered origin/experiment/buffered-trial-logging
-```
-
-Host firmware tests pass. MATLAB decoding/transport code was reviewed and tests
-are included, but MATLAB and physical board/camera execution were unavailable.
-Run Arduino IDE Verify and a short bench session before using this version for
-data collection. No claim is made that the earlier rig's USB fault is cured.
+Host firmware tests pass. MATLAB integration tests are included but remain
+unexecuted here because MATLAB and the physical rig/camera are unavailable.

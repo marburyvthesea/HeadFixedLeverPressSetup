@@ -1,5 +1,9 @@
 # Experimental trial-buffered press logging
 
+For the GUI and additional task runners on `feature/buffered-task-gui`, see
+[GUI.md](GUI.md). The BATCH transport below remains in use for full-trial and
+random-window sessions.
+
 This is an alternative to live press streaming and the general USB transmit
 queue in commit `57be043`. It uses the earlier direct command/acknowledgment
 handshake and removes timestamp transmission from the timed trial itself.
