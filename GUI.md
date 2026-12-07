@@ -63,6 +63,8 @@ connection or send competing commands from a timer.
 | Buzzer/full trial | `runBuzzerLeverSessionVideoRecord_unified.m` | A selected press during the trial qualifies for one end-of-trial reward. Both levers' in-trial times are buffered. |
 | Random active window | `runRandomActiveWindowLeverSession.m` | A selected press inside the randomized window qualifies. Both levers' early/window/late press times are buffered. |
 | Omission | `runOmissionLeverSessionVideoRecord.m` | Withhold for the full interval to earn water. A selected press cancels that attempt, waits the reset delay, then starts a new cued interval. Both levers' in-interval times are recorded. |
+| Random interval, trial-start buzzer | `runRandomIntervalLeverSession.m` | Buzzer starts each trial; the reward arms silently after an exponential delay; the next selected press opens the valve at once and ends the trial. In-trial press times of both levers are buffered. See below. |
+| Variable interval | `runVariableIntervalLeverSession.m` | Free-running schedule of Manusky et al. 2026: once per interval a reward arms at a random time and the next selected press earns tone + reward. Every press of both levers is timestamped. See below. |
 
 The omission contingency matches the existing reset-on-press standalone task.
 Its selected presses are marked `SelectedLever`; `Qualifying` is false because
@@ -83,6 +85,109 @@ and duration each have minimum/maximum inputs. Fixed duration uses equal bounds.
 The latest onset plus longest duration must fit inside the total trial.
 `Inf` disables a host count cap. Immediate caps can include already-queued
 records while stopping; they are not a hardware-exact maximum pulse count.
+
+## Random interval with a trial-start buzzer (RI) task
+
+This is the RI design of `leverTaskControllerRI.ino` and the earlier
+standalone `runRandomIntervalLeverSession.m`, moved into the unified sketch and
+the trial-buffered runner so that it can be selected in the GUI. The standalone
+script of the same name now calls the shared runner.
+
+- The buzzer sounds at trial onset, as in the full-trial and window tasks.
+- The arming latency is drawn from an exponential distribution with mean
+  `riMeanIntervalSeconds`, truncated at `trialSeconds` (the trial cap).
+- Arming is silent: no tone, no output pin and no serial message mark it.
+- The first fresh selected-lever press at or after arming opens the valve
+  immediately and ends the trial. Earlier presses have no consequence and do
+  not reset the timer. Once armed, the reward stays available until the cap.
+- A trial that reaches the cap ends without reward. The pause then runs, the
+  data is read out and saved, and the next buzzer starts a fresh draw.
+
+Inside a trial the arming hazard is constant at 1/mean. Truncation at the cap
+is the only departure: a fraction exp(-cap/mean) of trials reach the cap before
+arming (1.8% at 4x the mean, 0.03% at 8x). The runner prints that fraction and
+warns when the cap is under 4x the mean. Defaults: mean 30 s, cap 120 s, pause
+1 s, buzzer 0.5 s at 4 kHz.
+
+Transport is the BATCH protocol of the window task: no USB output during the
+trial or the reward pulse, a MAT checkpoint before the board is acknowledged,
+and CONTINUE before the next trial. Presses between trials are not timestamped.
+The buffer holds 1,024 presses per trial; a trial that exceeds it is aborted
+without reward and the session stops, so keep the cap within a range the
+animal cannot fill.
+
+Saved data: the standard trial columns, with `WindowStartMs` holding the arming
+latency and `WindowEndMs` the cap, plus `ArmOffsetMs`, `ScheduleArmed` (false
+when the draw exceeded the cap), `HarvestOffsetMs`, `CollectionLatencyMs`
+(arming to rewarded press; NaN without a reward) and the pre/post-arming press
+counts per lever. `pressEvents.Phase` is PREARM or ARMED and `Qualifying` marks
+the harvesting press. A rewarded trial ends at its harvesting press, so
+`ArduinoEndMs` is the press time and the valve-open time.
+
+Controller commands: `SET_TASK,RI`, `SET_TRIAL,<capMs>,<pauseMs>,<buzzerMs>,<Hz>`,
+then `SET_RI,<meanIntervalMs>,<seed>`. With logging OFF the sketch still emits
+the `RI_START` / `RI_END` / `RI_ABORT` records of the earlier RI sketch.
+
+## Variable interval (VI) task
+
+This task reproduces the variable-interval training of Manusky et al. 2026,
+"Goal-directed actions and habits in head-fixed mice" (Front. Behav. Neurosci.
+20:1751553, doi:10.3389/fnbeh.2026.1751553). The paper names the schedules
+VI15s and VI30s and ran them with the Otis-lab REACHER firmware. Its
+`operant_VI` sketch (2025 releases) and the current `vi` sketch use the same
+rule, which this task implements:
+
+- Cycles of the interval length T run back to back from START to STOP. There
+  are no trials, no trial-onset buzzer, no pauses and no CONTINUE handshake.
+- In each cycle the reward arms at a uniformly random millisecond in [0, T)
+  and stays armed until the cycle ends.
+- The first selected-lever press while it is armed starts the tone at once and
+  opens the valve after the press-to-reward delay. At most one reward per
+  cycle. A reward that is not collected is lost when its cycle ends.
+- Every other press, and every press of the unselected lever, has no
+  consequence. All of them are timestamped and classified.
+
+This is not a Fleshler-Hoffman VI and not a constant-probability random
+interval schedule: the time from one armed reward to the next ranges from 0 to
+2T with mean T, and the armed reward is held only until the cycle boundary.
+
+| Setting | Default | Source |
+| --- | --- | --- |
+| Interval T | 30 s (15 s for the single VI15 day) | Paper |
+| Session | 60 min | Paper |
+| Tone at the rewarded press | 1 s, 8 kHz | Paper |
+| Press-to-reward delay | 1 s (valve opens at tone offset) | Paper: tone "followed by" reward; REACHER 2025 started the pump at cue offset |
+| Post-reward timeout | 0 s (off) | The 2025 `operant_VI` sketch applied none. Later REACHER releases default to 20 s; set 20 to match those. |
+| Reward | One valve pulse of the sketch's `solenoidMs` | Rig. The paper delivered 12.5 uL of 10% Ensure over 2 s. |
+| Random seed | New seed per session, saved | Rig addition; REACHER seeds from pin noise. |
+
+Paper sequence: FR1 until 50 active presses per 60-min session on two
+consecutive days, VI15 for 1 day, then VI30 for 2 days (limited training) or
+7 days (overtraining). The paper's FR1 stage paired every active press with
+the tone; the Immediate task here has no tone.
+
+Controller lines (live, as in Immediate/Omission):
+
+```text
+VI_CYCLE,<cycle>,<cycleStartMs>,<availableOffsetMs>
+VI_PRESS,<pressNumber>,<leverId>,<REWARD|EARLY|LATE|TIMEOUT|UNSELECTED>,<cycle>,<pressMs>
+VI_REWARD,<rewardNumber>,<pressNumber>,<cycle>,<pressMs>,<valveOpenMs>
+VI_REWARD_CANCELLED,<pressNumber>,<cycle>,<pressMs>      (STOP before the valve opened)
+VI_END,<cycle>,<stopMs>,<presses>,<earned>,<valveOpens>,<cancelled>
+```
+
+Saved data: `results` has one row per cycle (`Outcome` EARNED or MISSED;
+`WaterDelivered` is 1 when that cycle's earned reward reached the valve;
+the cycle cut short by STOP has `Completed` false). `pressEvents` has one row
+per press with `Phase` set to the class above, `Trial` set to the cycle and
+`Qualifying` true for the rewarded press. The MAT file and
+`_vi_cycles.csv` / `_vi_rewards.csv` add `viSchedule` (cycle onsets and
+availability times) and `viRewards` (rewarded press and valve-opening times).
+The runner cross-checks every record against the schedule and the
+controller's `VI_END` totals. Session time zero is the onset of cycle 1.
+
+A sketch without this task answers `ERROR,INVALID_TASK`; the runner then asks
+for the updated sketch to be uploaded. The four existing tasks are unchanged.
 
 ## Data and standalone use
 
@@ -128,6 +233,25 @@ addpath('tests');
 test_buffered_decoder
 test_buffered_runner
 test_live_runner
+```
+
+The VI task has its own host check, which runs the actual sketch through
+one-hour simulated sessions and compares every press with the REACHER rule:
+
+```sh
+g++ -std=c++17 -O1 -Wall -Wextra -Werror -I tests tests/vi_controller_test.cpp -o /tmp/vi_controller_test
+/tmp/vi_controller_test
+```
+
+`test_live_runner` now also replays a VI transcript recorded from the sketch.
+
+The RI task has the same kind of host check (silent arming, immediate harvest,
+cap, exponential arming latency, BATCH silence and readout), and
+`test_buffered_decoder` / `test_buffered_runner` now include RI cases:
+
+```sh
+g++ -std=c++17 -O1 -Wall -Wextra -Werror -I tests tests/ri_controller_test.cpp -o /tmp/ri_controller_test
+/tmp/ri_controller_test
 ```
 
 MATLAB/UI, camera and physical board execution are unavailable in the authoring

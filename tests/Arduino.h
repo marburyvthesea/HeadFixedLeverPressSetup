@@ -10,6 +10,8 @@ inline unsigned long mockNow=1000;
 inline int mockPins[32]={};
 inline unsigned int mockRisingEdges[32]={};
 inline unsigned int mockToneCount=0;
+inline unsigned int mockToneHz=0;
+inline unsigned long mockToneMs=0,mockToneAt=0;
 inline bool (*mockAllowWrite)()=nullptr;
 inline unsigned long millis(){return mockNow;}
 inline void digitalWrite(byte pin,int value){
@@ -18,7 +20,7 @@ inline void digitalWrite(byte pin,int value){
 }
 inline int digitalRead(byte pin){return mockPins[pin];}
 inline void pinMode(byte pin,int mode){if(mode==INPUT_PULLUP)mockPins[pin]=HIGH;}
-inline void tone(byte,unsigned int,unsigned long){mockToneCount++;}
+inline void tone(byte,unsigned int hz,unsigned long ms){mockToneCount++;mockToneHz=hz;mockToneMs=ms;mockToneAt=mockNow;}
 inline void noTone(byte){}
 struct SerialMock {
  std::string output,input;

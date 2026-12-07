@@ -78,8 +78,16 @@ try
     else
         assert(numel(pending)==1,'Malformed BATCH_EMPTY response.');
     end
-    request("SET_TASK,"+settings.taskMode,"ACK_TASK",settings.ackTimeout, ...
-        ["ACK_TASK",settings.taskMode]);
+    try
+        request("SET_TASK,"+settings.taskMode,"ACK_TASK",settings.ackTimeout, ...
+            ["ACK_TASK",settings.taskMode]);
+    catch taskError
+        if settings.taskMode=="RI" && contains(string(taskError.message),"INVALID_TASK")
+            error('LeverBatch:Firmware', ...
+                'This controller has no RI task. Upload the updated leverTaskControllerWindow.ino.');
+        end
+        rethrow(taskError);
+    end
     request("SET_ACTIVE,"+settings.activeLevers,"ACK_ACTIVE",settings.ackTimeout, ...
         ["ACK_ACTIVE",settings.activeLevers]);
     trialMs = round(1000*[settings.trialSeconds settings.interTrialSeconds settings.buzzerSeconds]);
@@ -90,6 +98,19 @@ try
             settings.windowStartRangeMs(2),settings.windowLengthRangeMs(1), ...
             settings.windowLengthRangeMs(2),settings.sessionRandomSeed);
         request("SET_WINDOW,"+values,"ACK_WINDOW",settings.ackTimeout,split("ACK_WINDOW,"+values,","));
+    elseif settings.taskMode=="RI"
+        values = sprintf('%d,%d',settings.riMeanIntervalMs,settings.sessionRandomSeed);
+        request("SET_RI,"+values,"ACK_RI",settings.ackTimeout,split("ACK_RI,"+values,","));
+        % Truncation at the cap is the only departure from a flat arming hazard.
+        capRatio = settings.trialSeconds/settings.riMeanIntervalSeconds;
+        note = sprintf(['RI: mean %g s, cap %g s (%.1fx the mean); about %.1f%% of trials ' ...
+            'reach the cap before arming. Seed %d.'],settings.riMeanIntervalSeconds, ...
+            settings.trialSeconds,capRatio,100*exp(-capRatio),settings.sessionRandomSeed);
+        fprintf('%s\n',note); reportStatus(note);
+        if capRatio<4
+            warning('LeverBatch:RiTruncation', ...
+                'trialSeconds is only %.1fx the RI mean; use 4x or more to keep the hazard flat.',capRatio);
+        end
     end
     enabled = request("SET_PRESS_LOG,BATCH","ACK_PRESS_LOG",settings.ackTimeout);
     assert(numel(enabled)==4 && enabled(2)=="BATCH",'Matching BATCH firmware is required.');
@@ -133,13 +154,23 @@ try
                 actualLength>=settings.windowLengthRangeMs(1) && ...
                 actualLength<=settings.windowLengthRangeMs(2) && ...
                 snapshot.WindowEndMs<=plannedTrialMs,'Window metadata disagrees with acknowledged settings.');
+        elseif settings.taskMode=="RI"
+            assert(snapshot.WindowStartMs<=plannedTrialMs && snapshot.WindowEndMs==plannedTrialMs, ...
+                'RI arming latency or cap disagrees with acknowledged settings.');
         else
             assert(snapshot.WindowStartMs==0 && snapshot.WindowEndMs==plannedTrialMs, ...
                 'Full-trial window disagrees with acknowledged settings.');
         end
         if snapshot.Completed
-            assert(mod(snapshot.ArduinoEndMs-snapshot.ArduinoStartMs,2^32)>=plannedTrialMs, ...
-                'Completed trial ended before its configured duration.');
+            actualTrialMs = mod(snapshot.ArduinoEndMs-snapshot.ArduinoStartMs,2^32);
+            if settings.taskMode=="RI" && snapshot.WaterDelivered
+                % A rewarded RI trial ends at its harvesting press.
+                assert(actualTrialMs>=snapshot.WindowStartMs && actualTrialMs<plannedTrialMs, ...
+                    'Rewarded RI trial did not end at a harvest between arming and the cap.');
+            else
+                assert(actualTrialMs>=plannedTrialMs, ...
+                    'Completed trial ended before its configured duration.');
+            end
         end
         if isnan(firstTrialArduinoMs), firstTrialArduinoMs = snapshot.ArduinoStartMs; end
         [row,events,info] = decodeBufferedLeverTrial(snapshot,firstTrialArduinoMs);
@@ -170,6 +201,17 @@ try
         fprintf('Trial %d: presses=%d, eligible=%d, reward=%d, saved=%d, dropped=%d.\n', ...
             snapshot.Trial,row.PressCount,row.ActivePresses,row.WaterDelivered, ...
             row.CapturedPresses,row.DroppedPresses);
+        if settings.taskMode=="RI"
+            if ~row.ScheduleArmed, armText = "never armed (draw exceeded the cap)";
+            elseif row.WaterDelivered
+                armText = sprintf("armed at %.1f s, harvested %.1f s later after %d earlier presses", ...
+                    row.ArmOffsetMs/1000,row.CollectionLatencyMs/1000,row.PreArmPresses);
+            else
+                armText = sprintf("armed at %.1f s, not harvested",row.ArmOffsetMs/1000);
+            end
+            fprintf('Trial %d: %s.\n',snapshot.Trial,armText);
+            reportStatus(sprintf('Trial %d: %s.',snapshot.Trial,armText));
+        end
         if snapshot.DroppedPresses>0
             session.StopReason = "Device press-buffer overflow";
             stopController(); break;
@@ -401,6 +443,14 @@ reportStatus("Session stopped. Output: "+string(folder));
             payload.sessionWindowLengthRangeSeconds = settings.windowLengthRangeMs/1000;
             payload.sessionRandomSeed = settings.sessionRandomSeed;
             payload.sessionMaxWaterDeliveries = settings.maxWaterDeliveries;
+        elseif settings.taskMode=="RI"
+            payload.sessionRiMeanIntervalSeconds = settings.riMeanIntervalSeconds;
+            payload.sessionRandomSeed = settings.sessionRandomSeed;
+            payload.sessionMaxWaterDeliveries = settings.maxWaterDeliveries;
+            payload.sessionExpectedUnarmedFraction = exp(-settings.trialSeconds/settings.riMeanIntervalSeconds);
+            payload.riInfo = struct('Schedule',"Buzzer at trial onset; arming latency exponential with mean riMeanIntervalSeconds, truncated at trialSeconds; silent arming; first selected press at/after arming opens the valve at once and ends the trial", ...
+                'Columns',"ArmOffsetMs = arming latency (= cap when never armed); HarvestOffsetMs = rewarded press; CollectionLatencyMs = harvest - arming; WindowStartMs/WindowEndMs = arming latency/cap", ...
+                'PressPhases',"PREARM = before arming; ARMED = at/after arming; Qualifying = the harvesting press");
         end
         durableSave(matFile,payload);
     end
@@ -466,7 +516,7 @@ function durableSave(filename,payload)
 end
 function c = validateSettings(c)
     c.taskMode = string(c.taskMode); c.activeLevers = upper(strtrim(string(c.activeLevers)));
-    assert(ismember(c.taskMode,["TRIAL","WINDOW"]),'Batch mode supports TRIAL and WINDOW.');
+    assert(ismember(c.taskMode,["TRIAL","WINDOW","RI"]),'Batch mode supports TRIAL, WINDOW and RI.');
     assert(isscalar(c.activeLevers) && ismember(c.activeLevers,["LEVER1","LEVER2","BOTH"]),'Invalid active levers.');
     assert(c.saveResults,'Batch mode requires saveResults=true for checkpoint-before-ACK.');
     assert(c.baudRate==115200,'Firmware baud rate must be 115200.');
@@ -488,6 +538,19 @@ function c = validateSettings(c)
     if c.recordVideo || c.showVideoPreview
         validateattributes(c.videoDevice,{'numeric'},{'scalar','integer','positive'});
         validateattributes(c.savedVideoFrameRate,{'numeric'},{'scalar','finite','positive'});
+    end
+    if c.taskMode=="RI"
+        % trialSeconds is the cap (truncation point); the mean cannot exceed it.
+        validateattributes(c.riMeanIntervalSeconds,{'numeric'},{'scalar','finite','>=',0.1,'<=',c.trialSeconds});
+        c.riMeanIntervalSeconds = round(1000*c.riMeanIntervalSeconds)/1000;
+        c.riMeanIntervalMs = round(1000*c.riMeanIntervalSeconds);
+        if ~isfield(c,'randomSeed'), c.randomSeed = []; end
+        if isempty(c.randomSeed)
+            old = rng; rng('shuffle'); c.sessionRandomSeed = randi(2147483646); rng(old);
+        else
+            validateattributes(c.randomSeed,{'numeric'},{'scalar','integer','>=',1,'<=',2147483646});
+            c.sessionRandomSeed = double(c.randomSeed);
+        end
     end
     if c.taskMode=="WINDOW"
         validateattributes(c.windowStartRangeSeconds,{'numeric'},{'row','numel',2,'finite','nonnegative'});

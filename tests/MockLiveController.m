@@ -4,6 +4,8 @@ classdef MockLiveController < handle
         Rx = uint8([])
         Mode = "IMMEDIATE"
         OmissionMs = 1000
+        SupportsVi = true
+        Started = false
         Retained = false
         RetainedAcknowledged = false
         OutputRoot = ""
@@ -29,6 +31,12 @@ classdef MockLiveController < handle
             LEVER_LIVE_TEST_LOG.Commands(end+1,1) = line;
             switch t(1)
                 case "STOP"
+                    if obj.Mode=="VI" && obj.Started
+                        % Output of the actual sketch for STOP 100 ms after press 9.
+                        obj.reply("VI_REWARD_CANCELLED,9,5,9182");
+                        obj.reply("VI_END,5,9282,9,4,3,1");
+                    end
+                    obj.Started = false;
                     obj.reply("ACK_STOP");
                 case "GET_CAPABILITIES"
                     obj.reply("CAPABILITIES,GUI1,325");
@@ -52,14 +60,39 @@ classdef MockLiveController < handle
                     obj.reply("ACK_BATCH,9");
                 case "SET_TASK"
                     assert(~obj.Retained || obj.RetainedAcknowledged,'Reconfiguration would overwrite unACKed data.');
+                    if t(2)=="VI" && ~obj.SupportsVi
+                        obj.reply("ERROR,INVALID_TASK"); return;
+                    end
                     obj.Mode = t(2); obj.reply("ACK_TASK,"+obj.Mode);
                 case "SET_ACTIVE", obj.reply("ACK_ACTIVE,"+t(2));
                 case "SET_PRESS_LOG", obj.reply("ACK_PRESS_LOG,"+t(2));
                 case "SET_OMISSION"
                     obj.OmissionMs = str2double(t(2)); obj.reply("ACK_OMISSION,"+join(t(2:end),","));
+                case "SET_VI"
+                    obj.reply("ACK_VI,"+join(t(2:end),","));
                 case "START"
-                    obj.reply("ACK_START");
-                    if obj.Mode=="IMMEDIATE"
+                    obj.reply("ACK_START"); obj.Started = true;
+                    if obj.Mode=="VI"
+                        % Recorded from the actual sketch on the host mock:
+                        % SET_VI,2000,500,8000,300,0,5 with LEVER2 selected.
+                        obj.reply("VI_CYCLE,1,1000,1844");
+                        obj.reply("VI_PRESS,1,2,EARLY,1,1922");
+                        obj.reply("VI_PRESS,2,1,UNSELECTED,1,2844");
+                        obj.reply("VI_PRESS,3,2,REWARD,1,2849");
+                        obj.reply("VI_PRESS,4,2,LATE,1,2879");
+                        obj.reply("VI_CYCLE,2,3000,1828");
+                        obj.reply("VI_REWARD,1,3,1,2849,3149");
+                        obj.reply("VI_CYCLE,3,5000,1696");
+                        obj.reply("VI_PRESS,5,2,REWARD,3,6900");
+                        obj.reply("VI_CYCLE,4,7000,834");
+                        obj.reply("VI_REWARD,2,5,3,6900,7200");
+                        obj.reply("VI_PRESS,6,2,EARLY,4,7833");
+                        obj.reply("VI_PRESS,7,2,REWARD,4,7834");
+                        obj.reply("VI_REWARD,3,7,4,7834,8134");
+                        obj.reply("VI_CYCLE,5,9000,180");
+                        obj.reply("VI_PRESS,8,1,UNSELECTED,5,9181");
+                        obj.reply("VI_PRESS,9,2,REWARD,5,9182");
+                    elseif obj.Mode=="IMMEDIATE"
                         obj.reply("PRESS,1,2,1,1000");
                         obj.reply("PRESS,2,1,0,1100");
                         obj.reply("PRESS,3,2,1,1200");

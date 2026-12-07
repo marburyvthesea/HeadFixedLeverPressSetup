@@ -7,9 +7,13 @@ function test_buffered_runner
     checkRun("GET_COUNTS","");
     checkRun("","AFTER_START");
     checkRun("","BEFORE_START");
+    checkRun("","","RI");
+    checkRun("GET_COUNTS","","RI");
+    checkRun("","AFTER_START","RI");
     fprintf('Actual buffered runner accumulation/checkpoint/error-cleanup checks passed.\n');
 end
-function checkRun(failureCommand,stopAt)
+function checkRun(failureCommand,stopAt,mode)
+    if nargin<3, mode = "TRIAL"; end
     global LEVER_BATCH_TEST_CONTROLLER LEVER_BATCH_TEST_LOG
     root = fileparts(fileparts(mfilename('fullpath')));
     fixture = tempname; mkdir(fixture);
@@ -32,14 +36,14 @@ function checkRun(failureCommand,stopAt)
         'SerialDeleted',false,'CheckpointTrials',zeros(0,1),'CheckpointRows',zeros(0,1), ...
         'CheckpointPressRows',zeros(0,1),'AcknowledgedTrials',zeros(0,1));
     LEVER_BATCH_TEST_CONTROLLER = MockBufferedController(output,failureCommand);
-    settings = struct('taskMode',"TRIAL",'portName',"MOCK_PORT",'baudRate',115200, ...
+    settings = struct('taskMode',mode,'portName',"MOCK_PORT",'baudRate',115200, ...
         'sessionMinutes',1,'readyTimeout',2,'ackTimeout',1,'serialStallGraceSeconds',1, ...
         'saveResults',true,'outFileBase',"test",'activeLevers',"LEVER2", ...
         'trialSeconds',1,'interTrialSeconds',0,'buzzerSeconds',0,'buzzerFrequencyHz',4000, ...
         'videoFolder',string(output),'mouseID',"mock",'recordVideo',false, ...
         'showVideoPreview',false,'videoAdaptor',"unused",'videoDevice',1, ...
         'videoFormat',"unused",'cameraFrameRate',"",'savedVideoFrameRate',113, ...
-        'maxWaterDeliveries',2);
+        'maxWaterDeliveries',2,'riMeanIntervalSeconds',0.5,'randomSeed',5);
     requestedStop = false;
     settings.ShouldStopFcn = @shouldStop;
     settings.StatusFcn = @recordStatus;
@@ -73,7 +77,21 @@ function checkRun(failureCommand,stopAt)
         assert(isequal(LEVER_BATCH_TEST_LOG.CheckpointPressRows,[2;4]));
         assert(numel(saved.trialBatches)==2 && numel(saved.trialInfo)==2);
         assert(saved.stopAcknowledged && saved.session.StopAcknowledged);
-        fprintf('Two-trial actual-runner test passed.\n');
+        if mode=="RI"
+            commands = LEVER_BATCH_TEST_LOG.Commands;
+            assert(find(commands=="SET_TRIAL,1000,0,0,4000",1)<find(commands=="SET_RI,500,5",1));
+            assert(find(commands=="SET_RI,500,5",1)<find(commands=="SET_PRESS_LOG,BATCH",1));
+            assert(session.TaskMode=="RI" && session.Settings.sessionRandomSeed==5);
+            assert(isequal(results.ArmOffsetMs,[50;50]) && all(results.ScheduleArmed));
+            assert(isequal(results.HarvestOffsetMs,[100;100]) && isequal(results.CollectionLatencyMs,[50;50]));
+            assert(isequal(results.PreArmPresses,[1;1]) && isequal(results.WaterDelivered,[1;1]));
+            assert(isequal(results.ArduinoEndMs-results.ArduinoStartMs,[100;100]));
+            assert(isequal(events.Phase,["PREARM";"ARMED";"PREARM";"ARMED"]));
+            assert(isequal(events.Qualifying,[false;true;false;true]));
+            assert(saved.sessionRiMeanIntervalSeconds==0.5 && saved.sessionRandomSeed==5);
+            assert(abs(saved.sessionExpectedUnarmedFraction-exp(-2))<1e-12);
+        end
+        fprintf('Two-trial actual-runner test passed (%s).\n',mode);
     else
         assert(contains(session.Error,"INJECTED_READOUT_FAILURE"),'Injected error was not preserved.');
         assert(isempty(LEVER_BATCH_TEST_LOG.AcknowledgedTrials), ...

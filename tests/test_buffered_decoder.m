@@ -43,6 +43,40 @@ expectFailure(@() decodeBufferedLeverTrial(s));
 % An event at the completed trial deadline is outside the interval.
 s = snapshot("TRIAL",2000); s.Lever1Presses = 1;
 expectFailure(@() decodeBufferedLeverTrial(s));
+% RI: L2@100 before arming (500 ms), L1@600 armed but unselected, L2@700 harvests
+% and ends the trial there, long before the 120 s cap.
+s = snapshot("RI",[201;1200;1401]); s.WindowStartMs = 500; s.WindowEndMs = 120000;
+s.ArduinoEndMs = 1700; s.Lever1Presses = 1; s.Lever2Presses = 2;
+s.ActivePresses = 1; s.WaterDelivered = 1;
+[r,e,info] = decodeBufferedLeverTrial(s,1000);
+assert(isequal(e.Phase,["PREARM";"ARMED";"ARMED"]) && isequal(e.Qualifying,[false;false;true]));
+assert(isequal(e.TrialElapsedMs,[100;600;700]) && isequal(e.SelectedLever,[true;false;true]));
+assert(r.ArmOffsetMs==500 && r.ScheduleArmed && r.HarvestOffsetMs==700 && r.CollectionLatencyMs==200);
+assert(r.PreArmLever1Presses==0 && r.PreArmLever2Presses==1 && r.PreArmPresses==1);
+assert(r.PostArmLever1Presses==1 && r.PostArmLever2Presses==1);
+assert(r.WaterDelivered==1 && r.Completed && r.WindowStartMs==500 && r.WindowEndMs==120000);
+assert(info.EventsComplete && info.TrialCountsMatch);
+% RI trial whose draw exceeded the cap: never armed, pressing to the end earns nothing.
+s = snapshot("RI",1999); s.WindowStartMs = 1000; s.WindowEndMs = 1000; s.Lever2Presses = 1;
+[r,e] = decodeBufferedLeverTrial(s);
+assert(isequal(e.Phase,"PREARM") && ~e.Qualifying && ~r.ScheduleArmed && r.WaterDelivered==0);
+assert(isnan(r.HarvestOffsetMs) && isnan(r.CollectionLatencyMs) && r.ArmOffsetMs==1000);
+% Armed at 400 ms but no selected press afterwards: completed at the cap, unrewarded.
+s = snapshot("RI",[201;1000]); % L2@100 (pre-arm), L1@500 (armed, unselected)
+s.WindowStartMs = 400; s.WindowEndMs = 1000; s.Lever1Presses = 1; s.Lever2Presses = 1;
+[r,e] = decodeBufferedLeverTrial(s);
+assert(isequal(e.Phase,["PREARM";"ARMED"]) && ~any(e.Qualifying) && r.ScheduleArmed && isnan(r.HarvestOffsetMs));
+% A rewarded RI trial must end at its harvesting press.
+s = snapshot("RI",[201;1200;1401]); s.WindowStartMs = 500; s.WindowEndMs = 120000;
+s.ArduinoEndMs = 1800; s.Lever1Presses = 1; s.Lever2Presses = 2; s.ActivePresses = 1; s.WaterDelivered = 1;
+expectFailure(@() decodeBufferedLeverTrial(s));
+% An armed selected-lever press without a reward contradicts the task rule.
+s = snapshot("RI",1401); s.WindowStartMs = 500; s.WindowEndMs = 1000; s.Lever2Presses = 1;
+expectFailure(@() decodeBufferedLeverTrial(s));
+% A harvest before arming is impossible.
+s = snapshot("RI",401); s.WindowStartMs = 500; s.WindowEndMs = 120000; s.ArduinoEndMs = 1200;
+s.Lever2Presses = 1; s.ActivePresses = 1; s.WaterDelivered = 1;
+expectFailure(@() decodeBufferedLeverTrial(s));
 fprintf('Buffered press decoder checks passed.\n');
 end
 function s = snapshot(mode,words)

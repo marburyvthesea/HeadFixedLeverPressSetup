@@ -9,21 +9,35 @@ for k=1:numel(numericNames)
     validateattributes(snapshot.(numericNames{k}),{'numeric','logical'}, ...
         {'scalar','finite','integer','nonnegative'});
 end
-assert(ismember(string(snapshot.TaskMode),["TRIAL","WINDOW"]),'Invalid snapshot task.');
+assert(ismember(string(snapshot.TaskMode),["TRIAL","WINDOW","RI"]),'Invalid snapshot task.');
+isRi = string(snapshot.TaskMode)=="RI";
 assert(ismember(string(snapshot.ActiveLevers),["BOTH","LEVER1","LEVER2"]),'Invalid lever selection.');
 assert(snapshot.Trial>=1 && snapshot.StoredPresses<=1024,'Invalid trial/capture count.');
 assert(all(ismember([snapshot.Completed snapshot.WaterDelivered snapshot.Acknowledged],[0 1])), ...
     'Invalid result flags.');
 assert(snapshot.ArduinoStartMs<2^32 && snapshot.ArduinoEndMs<2^32,'Invalid Arduino clock.');
-assert(snapshot.WindowStartMs<snapshot.WindowEndMs && snapshot.WindowEndMs<=3600000, ...
-    'Invalid response window.');
+if isRi
+    % RI: WindowStartMs is the arming latency (equal to the cap when the draw
+    % exceeded it, i.e. the trial never armed); WindowEndMs is the trial cap.
+    assert(snapshot.WindowStartMs<=snapshot.WindowEndMs && snapshot.WindowEndMs>=1 && ...
+        snapshot.WindowEndMs<=3600000,'Invalid RI arming latency or trial cap.');
+else
+    assert(snapshot.WindowStartMs<snapshot.WindowEndMs && snapshot.WindowEndMs<=3600000, ...
+        'Invalid response window.');
+end
 words = double(snapshot.PackedPresses(:));
 assert(numel(words)==snapshot.StoredPresses && all(isfinite(words)) && ...
     all(words>=0) && all(words==fix(words)) && all(words<2^32),'Invalid packed press data.');
 elapsed = floor(words/2); lever = mod(words,2)+1;
 duration = mod(snapshot.ArduinoEndMs-snapshot.ArduinoStartMs,2^32);
 assert(all(elapsed<=3600000) && all(diff(elapsed)>=0),'Press times are invalid or out of order.');
-if snapshot.Completed
+if snapshot.Completed && isRi && snapshot.WaterDelivered
+    % A rewarded RI trial ends at its harvesting press, after arming and before the cap.
+    assert(duration>=snapshot.WindowStartMs && duration<snapshot.WindowEndMs, ...
+        'Rewarded RI trial did not end between arming and the cap.');
+    assert(~isempty(elapsed) && elapsed(end)==duration, ...
+        'Rewarded RI trial does not end at its last captured press.');
+elseif snapshot.Completed
     assert(snapshot.WindowEndMs<=duration,'Completed interval ends before its response window.');
     assert(all(elapsed<duration),'Completed-trial press falls outside its captured interval.');
 else
@@ -37,8 +51,13 @@ if string(snapshot.TaskMode)=="WINDOW"
     phase(:) = "WINDOW";
     phase(elapsed<snapshot.WindowStartMs) = "EARLY";
     phase(elapsed>=snapshot.WindowEndMs) = "LATE";
+elseif isRi
+    phase(:) = "ARMED";
+    phase(elapsed<snapshot.WindowStartMs) = "PREARM";
 end
-qualifying = selected & ismember(phase,["TRIAL","WINDOW"]);
+% RI: the only selected press that can follow arming is the harvesting press.
+qualifying = selected & ismember(phase,["TRIAL","WINDOW","ARMED"]);
+assert(~isRi || sum(qualifying)<=1,'An RI trial holds more than one armed selected-lever press.');
 assert(snapshot.ActivePresses<=snapshot.Lever1Presses+snapshot.Lever2Presses,'Invalid selected-press count.');
 assert(snapshot.WaterDelivered==double(snapshot.Completed && snapshot.ActivePresses>0), ...
     'Snapshot reward command disagrees with the task rule.');
@@ -77,6 +96,21 @@ result = table(snapshot.Trial,NaT,NaT,snapshot.Lever1Presses+snapshot.Lever2Pres
     'WindowEndMs','WindowLengthMs','EarlyLever1Presses','EarlyLever2Presses','WindowLever1Presses', ...
     'WindowLever2Presses','LateLever1Presses','LateLever2Presses','NonQualifyingPresses', ...
     'CapturedPresses','DroppedPresses','EventsComplete','HostReadoutAt'});
+if isRi
+    % Columns of the earlier standalone RI runner. Latencies are NaN without a harvest.
+    harvestOffsetMs = NaN; collectionLatencyMs = NaN;
+    if snapshot.WaterDelivered
+        harvestOffsetMs = duration; collectionLatencyMs = duration-snapshot.WindowStartMs;
+    end
+    extra = table(snapshot.WindowStartMs,snapshot.WindowStartMs<snapshot.WindowEndMs, ...
+        harvestOffsetMs,collectionLatencyMs, ...
+        sum(lever==1 & phase=="PREARM"),sum(lever==2 & phase=="PREARM"), ...
+        sum(lever==1 & phase=="ARMED"),sum(lever==2 & phase=="ARMED"),sum(phase=="PREARM"), ...
+        'VariableNames',{'ArmOffsetMs','ScheduleArmed','HarvestOffsetMs','CollectionLatencyMs', ...
+        'PreArmLever1Presses','PreArmLever2Presses','PostArmLever1Presses', ...
+        'PostArmLever2Presses','PreArmPresses'});
+    result = [result extra];
+end
 info = struct('ProtocolVersion',2,'Transport',"BATCH",'CaptureScope',"In-trial presses only", ...
     'CapacityPerTrial',1024,'TimestampResolutionMs',1,'DebounceMs',10, ...
     'TrialCountsMatch',countsMatch,'EventsComplete',completeEvents, ...

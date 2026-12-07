@@ -1,0 +1,1598 @@
+diff --git a/decodeBufferedLeverTrial.m b/decodeBufferedLeverTrial.m
+index 9444144..42f7f37 100644
+--- a/decodeBufferedLeverTrial.m
++++ b/decodeBufferedLeverTrial.m
+@@ -9,21 +9,35 @@ for k=1:numel(numericNames)
+     validateattributes(snapshot.(numericNames{k}),{'numeric','logical'}, ...
+         {'scalar','finite','integer','nonnegative'});
+ end
+-assert(ismember(string(snapshot.TaskMode),["TRIAL","WINDOW"]),'Invalid snapshot task.');
++assert(ismember(string(snapshot.TaskMode),["TRIAL","WINDOW","RI"]),'Invalid snapshot task.');
++isRi = string(snapshot.TaskMode)=="RI";
+ assert(ismember(string(snapshot.ActiveLevers),["BOTH","LEVER1","LEVER2"]),'Invalid lever selection.');
+ assert(snapshot.Trial>=1 && snapshot.StoredPresses<=1024,'Invalid trial/capture count.');
+ assert(all(ismember([snapshot.Completed snapshot.WaterDelivered snapshot.Acknowledged],[0 1])), ...
+     'Invalid result flags.');
+ assert(snapshot.ArduinoStartMs<2^32 && snapshot.ArduinoEndMs<2^32,'Invalid Arduino clock.');
+-assert(snapshot.WindowStartMs<snapshot.WindowEndMs && snapshot.WindowEndMs<=3600000, ...
+-    'Invalid response window.');
++if isRi
++    % RI: WindowStartMs is the arming latency (equal to the cap when the draw
++    % exceeded it, i.e. the trial never armed); WindowEndMs is the trial cap.
++    assert(snapshot.WindowStartMs<=snapshot.WindowEndMs && snapshot.WindowEndMs>=1 && ...
++        snapshot.WindowEndMs<=3600000,'Invalid RI arming latency or trial cap.');
++else
++    assert(snapshot.WindowStartMs<snapshot.WindowEndMs && snapshot.WindowEndMs<=3600000, ...
++        'Invalid response window.');
++end
+ words = double(snapshot.PackedPresses(:));
+ assert(numel(words)==snapshot.StoredPresses && all(isfinite(words)) && ...
+     all(words>=0) && all(words==fix(words)) && all(words<2^32),'Invalid packed press data.');
+ elapsed = floor(words/2); lever = mod(words,2)+1;
+ duration = mod(snapshot.ArduinoEndMs-snapshot.ArduinoStartMs,2^32);
+ assert(all(elapsed<=3600000) && all(diff(elapsed)>=0),'Press times are invalid or out of order.');
+-if snapshot.Completed
++if snapshot.Completed && isRi && snapshot.WaterDelivered
++    % A rewarded RI trial ends at its harvesting press, after arming and before the cap.
++    assert(duration>=snapshot.WindowStartMs && duration<snapshot.WindowEndMs, ...
++        'Rewarded RI trial did not end between arming and the cap.');
++    assert(~isempty(elapsed) && elapsed(end)==duration, ...
++        'Rewarded RI trial does not end at its last captured press.');
++elseif snapshot.Completed
+     assert(snapshot.WindowEndMs<=duration,'Completed interval ends before its response window.');
+     assert(all(elapsed<duration),'Completed-trial press falls outside its captured interval.');
+ else
+@@ -37,8 +51,13 @@ if string(snapshot.TaskMode)=="WINDOW"
+     phase(:) = "WINDOW";
+     phase(elapsed<snapshot.WindowStartMs) = "EARLY";
+     phase(elapsed>=snapshot.WindowEndMs) = "LATE";
++elseif isRi
++    phase(:) = "ARMED";
++    phase(elapsed<snapshot.WindowStartMs) = "PREARM";
+ end
+-qualifying = selected & ismember(phase,["TRIAL","WINDOW"]);
++% RI: the only selected press that can follow arming is the harvesting press.
++qualifying = selected & ismember(phase,["TRIAL","WINDOW","ARMED"]);
++assert(~isRi || sum(qualifying)<=1,'An RI trial holds more than one armed selected-lever press.');
+ assert(snapshot.ActivePresses<=snapshot.Lever1Presses+snapshot.Lever2Presses,'Invalid selected-press count.');
+ assert(snapshot.WaterDelivered==double(snapshot.Completed && snapshot.ActivePresses>0), ...
+     'Snapshot reward command disagrees with the task rule.');
+@@ -77,6 +96,21 @@ result = table(snapshot.Trial,NaT,NaT,snapshot.Lever1Presses+snapshot.Lever2Pres
+     'WindowEndMs','WindowLengthMs','EarlyLever1Presses','EarlyLever2Presses','WindowLever1Presses', ...
+     'WindowLever2Presses','LateLever1Presses','LateLever2Presses','NonQualifyingPresses', ...
+     'CapturedPresses','DroppedPresses','EventsComplete','HostReadoutAt'});
++if isRi
++    % Columns of the earlier standalone RI runner. Latencies are NaN without a harvest.
++    harvestOffsetMs = NaN; collectionLatencyMs = NaN;
++    if snapshot.WaterDelivered
++        harvestOffsetMs = duration; collectionLatencyMs = duration-snapshot.WindowStartMs;
++    end
++    extra = table(snapshot.WindowStartMs,snapshot.WindowStartMs<snapshot.WindowEndMs, ...
++        harvestOffsetMs,collectionLatencyMs, ...
++        sum(lever==1 & phase=="PREARM"),sum(lever==2 & phase=="PREARM"), ...
++        sum(lever==1 & phase=="ARMED"),sum(lever==2 & phase=="ARMED"),sum(phase=="PREARM"), ...
++        'VariableNames',{'ArmOffsetMs','ScheduleArmed','HarvestOffsetMs','CollectionLatencyMs', ...
++        'PreArmLever1Presses','PreArmLever2Presses','PostArmLever1Presses', ...
++        'PostArmLever2Presses','PreArmPresses'});
++    result = [result extra];
++end
+ info = struct('ProtocolVersion',2,'Transport',"BATCH",'CaptureScope',"In-trial presses only", ...
+     'CapacityPerTrial',1024,'TimestampResolutionMs',1,'DebounceMs',10, ...
+     'TrialCountsMatch',countsMatch,'EventsComplete',completeEvents, ...
+diff --git a/leverTaskControllerWindow/leverTaskControllerWindow.ino b/leverTaskControllerWindow/leverTaskControllerWindow.ino
+index 81ee2d8..8dfb6ec 100644
+--- a/leverTaskControllerWindow/leverTaskControllerWindow.ino
++++ b/leverTaskControllerWindow/leverTaskControllerWindow.ino
+@@ -45,7 +45,7 @@
+       disables these events. TRIAL/WINDOW BATCH records are unchanged.
+ 
+   Configure while stopped:
+-    SET_TASK,IMMEDIATE / TRIAL / WINDOW / OMISSION -> ACK_TASK,<task>
++    SET_TASK,IMMEDIATE / TRIAL / WINDOW / OMISSION / VI / RI -> ACK_TASK,<task>
+     SET_ACTIVE,BOTH / LEVER1 / LEVER2 -> ACK_ACTIVE,<selection>
+     SET_TRIAL,<windowMs>,<pauseMs>,<buzzerMs>,<frequencyHz>
+       -> ACK_TRIAL,<same four values>
+@@ -86,6 +86,62 @@
+     counted, but only SET_ACTIVE-selected lever presses reset the interval.
+   Water=1 means valve commanded on, NOT measured flow.
+ 
++  RI (random interval with a trial-onset buzzer; ported from leverTaskControllerRI):
++    SET_TASK,RI, then SET_TRIAL,<capMs>,<pauseMs>,<buzzerMs>,<frequencyHz>, then
++    SET_RI,<meanIntervalMs>,<seed> -> ACK_RI,<same two values>.
++      Bounds: 100 <= meanIntervalMs <= capMs, seed 1..2147483646. SET_TRIAL
++      clears the RI settings, so send SET_RI after it. Required before START.
++    Each trial opens with the buzzer and draws an arming latency from an
++    exponential distribution with mean meanIntervalMs, truncated at capMs (the
++    SET_TRIAL duration). Arming is SILENT: no tone, no pin change and no serial
++    output mark it. The first fresh selected-lever press at or after arming
++    opens the valve IMMEDIATELY and ends the trial. Earlier presses have no
++    consequence and do not reset the timer. Once armed, the reward stays
++    available until the cap; a trial that reaches the cap ends without reward.
++    The arming hazard is constant at 1/meanIntervalMs inside a trial. Truncation
++    at the cap is the only departure: keep capMs >= 4x the mean (8x is better).
++    The pause starts when the pulse finishes (or at the cap); CONTINUE enables
++    the next buzzer and a fresh draw.
++    Logging OFF (legacy records, as in leverTaskControllerRI):
++      RI_START,<number>,<startMs>,<armOffsetMs>
++      RI_END / RI_ABORT: the 10 TRIAL fields, followed by
++        <armOffsetMs>,<harvestOffsetMs>,<preArmL1>,<preArmL2>,<postArmL1>,<postArmL2>
++      armOffsetMs equals capMs when the draw exceeded the cap (never armed).
++      harvestOffsetMs is 0 unless water=1. activeCount is 1 for a harvest.
++    SET_PRESS_LOG,BATCH (used by the GUI): no USB output during the trial or the
++      reward pulse; both levers' in-trial press times are buffered as in
++      TRIAL/WINDOW. GET_WINDOW returns <armOffsetMs>,<capMs>; GET_CONTEXT
++      reports RI; GET_META's endMs is the harvesting press for a rewarded trial.
++
++  VI (variable interval; Manusky et al. 2026 / Otis-lab REACHER operant_VI):
++    SET_TASK,VI -> ACK_TASK,VI
++    SET_VI,<intervalMs>,<toneMs>,<toneHz>,<rewardDelayMs>,<timeoutMs>,<seed>
++      -> ACK_VI,<same six values>. Required before START.
++      Bounds: 1000 <= intervalMs <= 3600000; toneMs and rewardDelayMs <= intervalMs;
++      31 <= toneHz <= 20000; timeoutMs <= 3600000; seed 1..2147483646.
++    Schedule (free-running, no trials, no trial-onset cue, no CONTINUE):
++      Fixed cycles of intervalMs run back to back from START. In each cycle the
++      reward becomes available at a uniform random integer offset in
++      [0, intervalMs-1] and stays available until that cycle ends. The first
++      selected-lever press at or after the offset starts the tone at once and
++      opens the valve rewardDelayMs after the press. At most one reward per
++      cycle; an uncollected reward is lost when the cycle ends. A nonzero
++      timeoutMs makes selected-lever presses within timeoutMs of a rewarded
++      press ineffective (0 disables the timeout).
++    VI_CYCLE,<cycle>,<cycleStartMs>,<availableOffsetMs>
++    VI_PRESS,<pressNumber>,<leverId>,<class>,<cycle>,<pressDetectionMs>
++      class: REWARD (earned), EARLY (before the offset), LATE (reward already
++      taken this cycle), TIMEOUT, UNSELECTED (lever not in SET_ACTIVE).
++      Every debounced press of either lever during the session is reported.
++    VI_REWARD,<rewardNumber>,<pressNumber>,<cycle>,<pressMs>,<valveOpenMs>
++      Sent when the valve opens. Pulses never overlap; a pulse due while the
++      valve is busy opens after it closes plus the closed gap.
++    STOP: VI_REWARD_CANCELLED,<pressNumber>,<cycle>,<pressMs> for each earned
++      reward whose valve had not opened, then
++      VI_END,<cycle>,<stopMs>,<presses>,<earned>,<valveOpens>,<cancelled>,
++      then ACK_STOP after any open pulse finishes.
++    VI lines are sent live, as in IMMEDIATE/OMISSION; BATCH does not apply.
++
+   In TRIAL/WINDOW modes, a completed trial earns ONE reward if activeCount > 0.
+   Their pause starts after reward completion, or after an unrewarded trial;
+   MATLAB sends CONTINUE to enable the next trial.
+@@ -95,6 +151,7 @@
+ #include <Arduino.h>
+ #include <string.h>
+ #include <stdint.h>
++#include <math.h>
+ 
+ const byte buzzerPin = 5;
+ const byte solenoidPin = 7;
+@@ -103,7 +160,7 @@ const unsigned long solenoidMs = 325; // Rig setting supplied by the user.
+ const unsigned long valveClosedGapMs = 50;
+ const unsigned long primeWatchdogMs = 2000;
+ 
+-enum TaskMode { IMMEDIATE, TRIAL, WINDOW, OMISSION };
++enum TaskMode { IMMEDIATE, TRIAL, WINDOW, OMISSION, VI, RI };
+ enum TrialState {
+   NO_TRIAL,
+   TRIAL_RUNNING,
+@@ -157,6 +214,32 @@ unsigned long omissionBuzzerMs = 500;
+ unsigned long omissionBuzzerHz = 4000;
+ bool omissionConfigured = false;
+ 
++// Random-interval task with a trial-onset buzzer (see header).
++unsigned long riMeanIntervalMs = 30000, riSeed = 1;
++unsigned long riArmOffsetMs = 0, riHarvestOffsetMs = 0;
++unsigned long preArmL1 = 0, preArmL2 = 0, postArmL1 = 0, postArmL2 = 0;
++bool riConfigured = false, riHarvested = false;
++
++// Trial-structured tasks that share CONTINUE and the BATCH press buffer.
++bool batchTask() {
++  return taskMode == TRIAL || taskMode == WINDOW || taskMode == RI;
++}
++
++// Variable-interval task (see header). Defaults follow Manusky et al. 2026:
++// VI30, 1 s 8 kHz tone at the rewarded press, reward at tone offset, no timeout.
++enum ViPressClass { VI_REWARDED, VI_EARLY, VI_LATE, VI_TIMEOUT, VI_UNSELECTED };
++struct ViReward { unsigned long pressNumber, cycle, pressMs; };
++const byte viRewardCapacity = 4;
++unsigned long viIntervalMs = 30000, viToneMs = 1000, viToneHz = 8000;
++unsigned long viRewardDelayMs = 1000, viTimeoutMs = 0, viSeed = 1;
++bool viConfigured = false;
++unsigned long viCycle = 0, viCycleStartedAt = 0, viAvailableOffsetMs = 0;
++bool viRewardTaken = false, viTimeoutActive = false;
++unsigned long viTimeoutStartedAt = 0;
++unsigned long viPressCount = 0, viRewardsEarned = 0, viValveOpens = 0;
++ViReward viPending[viRewardCapacity];
++byte viPendingHead = 0, viPendingCount = 0;
++
+ const uint16_t batchCapacity = 1024;
+ uint32_t batchPressWords[batchCapacity];
+ uint16_t batchPressCount = 0;
+@@ -176,7 +259,7 @@ struct BatchSnapshot {
+ BatchSnapshot batchSnapshot = {};
+ 
+ bool batchCritical() {
+-  return batchLogging && (taskMode == TRIAL || taskMode == WINDOW) &&
++  return batchLogging && batchTask() &&
+          (trialState == TRIAL_RUNNING || valveActive);
+ }
+ 
+@@ -191,7 +274,8 @@ void freezeBatch(bool completed, bool water, unsigned long nowMs) {
+   batchSnapshot.lever1 = trialLever1;
+   batchSnapshot.lever2 = trialLever2;
+   batchSnapshot.active = trialActivePresses;
+-  batchSnapshot.windowStart = taskMode == WINDOW ? windowStartOffsetMs : 0;
++  batchSnapshot.windowStart = taskMode == WINDOW ? windowStartOffsetMs :
++                              (taskMode == RI ? riArmOffsetMs : 0);
+   batchSnapshot.windowEnd = taskMode == WINDOW ? windowEndOffsetMs : trialWindowMs;
+   batchSnapshot.mode = taskMode;
+   batchSnapshot.selected = activeLever;
+@@ -259,6 +343,22 @@ unsigned long drawWindowValue(unsigned long low, unsigned long high) {
+   return low + value % span;
+ }
+ 
++// Same generator, mapped into (0,1) for the exponential transform.
++float drawUnitInterval() {
++  windowRngState ^= windowRngState << 13;
++  windowRngState ^= windowRngState >> 17;
++  windowRngState ^= windowRngState << 5;
++  return (float)windowRngState / 4294967296.0f;
++}
++
++// Exponential with the given mean, truncated at capMs. Returning capMs means
++// the trial ends before the schedule ever arms.
++unsigned long drawExponentialMs(unsigned long meanMs, unsigned long capMs) {
++  float x = -(float)meanMs * logf(drawUnitInterval());
++  if (!(x < (float)capMs)) return capMs;
++  return (unsigned long)x;
++}
++
+ const byte queueCapacity = 32;
+ PressEvent pressQueue[queueCapacity];
+ byte queueHead = 0, queueTail = 0, queueCount = 0;
+@@ -321,6 +421,8 @@ void serviceWater(unsigned long nowMs) {
+ void printTrialResult(bool completed, bool water, unsigned long nowMs) {
+   if (taskMode == WINDOW)
+     Serial.print(completed ? F("WINDOW_END,") : F("WINDOW_ABORT,"));
++  else if (taskMode == RI)
++    Serial.print(completed ? F("RI_END,") : F("RI_ABORT,"));
+   else
+     Serial.print(completed ? F("TRIAL_END,") : F("TRIAL_ABORT,"));
+   Serial.print(trialNumber);
+@@ -341,6 +443,13 @@ void printTrialResult(bool completed, bool water, unsigned long nowMs) {
+     Serial.print(','); Serial.print(windowL2);
+     Serial.print(','); Serial.print(lateL1);
+     Serial.print(','); Serial.print(lateL2);
++  } else if (taskMode == RI) {
++    Serial.print(','); Serial.print(riArmOffsetMs);
++    Serial.print(','); Serial.print(riHarvestOffsetMs);
++    Serial.print(','); Serial.print(preArmL1);
++    Serial.print(','); Serial.print(preArmL2);
++    Serial.print(','); Serial.print(postArmL1);
++    Serial.print(','); Serial.print(postArmL2);
+   }
+   Serial.println();
+ }
+@@ -354,8 +463,29 @@ void finishStopIfReady() {
+ 
+ void requestStop() {
+   closePriming();
++  bool viWasActive = sessionActive && taskMode == VI;
+   sessionActive = false;
+   noTone(buzzerPin);
++  if (viWasActive) {
++    // An earned reward whose valve has not opened is cancelled, not delivered
++    // after STOP. A pulse that already started finishes before ACK_STOP.
++    unsigned long stopMs = millis();
++    byte cancelled = viPendingCount;
++    while (viPendingCount > 0) {
++      ViReward &reward = viPending[viPendingHead];
++      Serial.print(F("VI_REWARD_CANCELLED,")); Serial.print(reward.pressNumber);
++      Serial.print(','); Serial.print(reward.cycle);
++      Serial.print(','); Serial.println(reward.pressMs);
++      viPendingHead = (viPendingHead + 1) % viRewardCapacity;
++      viPendingCount--;
++    }
++    Serial.print(F("VI_END,")); Serial.print(viCycle);
++    Serial.print(','); Serial.print(stopMs);
++    Serial.print(','); Serial.print(viPressCount);
++    Serial.print(','); Serial.print(viRewardsEarned);
++    Serial.print(','); Serial.print(viValveOpens);
++    Serial.print(','); Serial.println(cancelled);
++  }
+   if (trialState == TRIAL_RUNNING) {
+     if (taskMode == OMISSION) {
+       Serial.print(F("INTERVAL_END,"));
+@@ -375,16 +505,92 @@ void requestStop() {
+   finishStopIfReady();
+ }
+ 
++// REACHER operant_VI: windowStart = now + random(0, interval), windowEnd =
++// now + interval. random(0, n) is uniform on the integers 0..n-1.
++void beginViCycle(unsigned long nowMs) {
++  viCycle++;
++  viCycleStartedAt = nowMs;
++  viAvailableOffsetMs = drawWindowValue(0, viIntervalMs - 1UL);
++  viRewardTaken = false;
++  Serial.print(F("VI_CYCLE,")); Serial.print(viCycle);
++  Serial.print(','); Serial.print(viCycleStartedAt);
++  Serial.print(','); Serial.println(viAvailableOffsetMs);
++}
++
++void serviceVi(unsigned long nowMs) {
++  // Roll the cycle BEFORE presses at or past its end are classified.
++  if (nowMs - viCycleStartedAt >= viIntervalMs) beginViCycle(nowMs);
++  if (viTimeoutActive && nowMs - viTimeoutStartedAt > viTimeoutMs) viTimeoutActive = false;
++  if (viPendingCount == 0 || valveActive) return;
++  if (valveGapActive && nowMs - valveClosedAt < valveClosedGapMs) return;
++  ViReward &reward = viPending[viPendingHead];
++  if (nowMs - reward.pressMs < viRewardDelayMs) return;
++  startWater();
++  viValveOpens++;
++  Serial.print(F("VI_REWARD,")); Serial.print(viValveOpens);
++  Serial.print(','); Serial.print(reward.pressNumber);
++  Serial.print(','); Serial.print(reward.cycle);
++  Serial.print(','); Serial.print(reward.pressMs);
++  Serial.print(','); Serial.println(valveStartedAt);
++  viPendingHead = (viPendingHead + 1) % viRewardCapacity;
++  viPendingCount--;
++}
++
++void handleViPress(byte id, unsigned long nowMs) {
++  if (nowMs - viCycleStartedAt >= viIntervalMs) beginViCycle(nowMs);
++  ViPressClass pressClass;
++  if (!isActiveLever(id)) pressClass = VI_UNSELECTED;
++  else if (viTimeoutActive && nowMs - viTimeoutStartedAt <= viTimeoutMs) pressClass = VI_TIMEOUT;
++  else if (viRewardTaken) pressClass = VI_LATE;
++  else if (nowMs - viCycleStartedAt < viAvailableOffsetMs) pressClass = VI_EARLY;
++  else pressClass = VI_REWARDED;
++  if (pressClass == VI_REWARDED && viPendingCount >= viRewardCapacity) {
++    Serial.println(F("ERROR,VI_REWARD_QUEUE_FULL,SESSION_STOPPED"));
++    requestStop();
++    return;
++  }
++  viPressCount++;
++  if (pressClass == VI_REWARDED) {
++    // Tone first: cue onset is the event tied to the press.
++    if (viToneMs > 0) tone(buzzerPin, (unsigned int)viToneHz, viToneMs);
++    viRewardTaken = true;
++    viRewardsEarned++;
++    ViReward &reward = viPending[(viPendingHead + viPendingCount) % viRewardCapacity];
++    reward.pressNumber = viPressCount;
++    reward.cycle = viCycle;
++    reward.pressMs = nowMs;
++    viPendingCount++;
++    if (viTimeoutMs > 0) {
++      viTimeoutActive = true;
++      viTimeoutStartedAt = nowMs;
++    }
++  }
++  Serial.print(F("VI_PRESS,")); Serial.print(viPressCount);
++  Serial.print(','); Serial.print(id);
++  Serial.print(',');
++  Serial.print(pressClass == VI_REWARDED ? F("REWARD") :
++               pressClass == VI_EARLY ? F("EARLY") :
++               pressClass == VI_LATE ? F("LATE") :
++               pressClass == VI_TIMEOUT ? F("TIMEOUT") : F("UNSELECTED"));
++  Serial.print(','); Serial.print(viCycle);
++  Serial.print(','); Serial.println(nowMs);
++}
++
+ void beginTrial(unsigned long nowMs) {
+   trialNumber++;
+   trialLever1 = trialLever2 = trialActivePresses = 0;
+   earlyL1 = earlyL2 = windowL1 = windowL2 = lateL1 = lateL2 = 0;
++  preArmL1 = preArmL2 = postArmL1 = postArmL2 = 0;
+   if (taskMode == WINDOW) {
+     windowStartOffsetMs = drawWindowValue(windowStartMinMs, windowStartMaxMs);
+     windowEndOffsetMs = windowStartOffsetMs +
+         drawWindowValue(windowLengthMinMs, windowLengthMaxMs);
++  } else if (taskMode == RI) {
++    riArmOffsetMs = drawExponentialMs(riMeanIntervalMs, trialWindowMs);
++    riHarvestOffsetMs = 0;
++    riHarvested = false;
+   }
+-  if (batchLogging && (taskMode == TRIAL || taskMode == WINDOW)) {
++  if (batchLogging && batchTask()) {
+     batchPressCount = 0; batchDropped = 0;
+     batchSnapshot.valid = false; batchSnapshot.acknowledged = false;
+     batchDeferredError = nullptr; // A pull requested in the preceding gap survives.
+@@ -395,20 +601,27 @@ void beginTrial(unsigned long nowMs) {
+   unsigned long cueMs = taskMode == OMISSION ? omissionBuzzerMs : buzzerMs;
+   unsigned long cueHz = taskMode == OMISSION ? omissionBuzzerHz : buzzerHz;
+   if (cueMs > 0) tone(buzzerPin, (unsigned int)cueHz, cueMs);
+-  if (batchLogging && (taskMode == TRIAL || taskMode == WINDOW)) return;
++  if (batchLogging && batchTask()) return;
+   if (taskMode == OMISSION) Serial.print(F("INTERVAL_START,"));
++  else if (taskMode == RI) Serial.print(F("RI_START,"));
+   else Serial.print(taskMode == WINDOW ? F("WINDOW_START,") : F("TRIAL_START,"));
+   Serial.print(trialNumber);
+   Serial.print(','); Serial.print(trialStartedAt);
+   if (taskMode == WINDOW) {
+     Serial.print(','); Serial.print(windowStartOffsetMs);
+     Serial.print(','); Serial.print(windowEndOffsetMs);
++  } else if (taskMode == RI) {
++    Serial.print(','); Serial.print(riArmOffsetMs);
+   }
+   Serial.println();
+ }
+ 
+ void serviceTrial(unsigned long nowMs) {
+   if (!sessionActive || taskMode == IMMEDIATE) return;
++  if (taskMode == VI) {
++    serviceVi(nowMs);
++    return;
++  }
+   if (taskMode == OMISSION) {
+     if (trialState == TRIAL_RUNNING &&
+         nowMs - trialStartedAt >= omissionIntervalMs) {
+@@ -438,7 +651,8 @@ void serviceTrial(unsigned long nowMs) {
+   }
+   if (trialState == TRIAL_RUNNING && nowMs - trialStartedAt >= trialWindowMs) {
+     noTone(buzzerPin);
+-    bool water = trialActivePresses > 0;
++    // RI trials normally end at the harvesting press; reaching the cap never pays.
++    bool water = taskMode != RI && trialActivePresses > 0;
+     if (water) startWater();
+     trialState = WAIT_REWARD;
+     if (batchLogging) freezeBatch(true, water, nowMs);
+@@ -456,6 +670,31 @@ void serviceTrial(unsigned long nowMs) {
+ 
+ void handlePress(byte id, unsigned long nowMs) {
+   if (!sessionActive) return;
++  if (taskMode == VI) {
++    handleViPress(id, nowMs);
++    return;
++  }
++  if (taskMode == RI) {
++    if (trialState != TRIAL_RUNNING) return;
++    if (id == 1) trialLever1++; else trialLever2++;
++    unsigned long elapsed = nowMs - trialStartedAt;
++    bool scheduleArmed = elapsed >= riArmOffsetMs;
++    if (scheduleArmed) { if (id == 1) postArmL1++; else postArmL2++; }
++    else { if (id == 1) preArmL1++; else preArmL2++; }
++    captureBatchPress(id, nowMs);
++    if (trialState != TRIAL_RUNNING) return; // Press-buffer overflow aborted the trial.
++    if (scheduleArmed && isActiveLever(id) && !riHarvested) {
++      riHarvested = true;
++      riHarvestOffsetMs = elapsed;
++      trialActivePresses++;
++      noTone(buzzerPin);
++      startWater();                 // deliver AT the harvesting press
++      trialState = WAIT_REWARD;
++      if (batchLogging) freezeBatch(true, true, nowMs);
++      else printTrialResult(true, true, nowMs);
++    }
++    return;
++  }
+   if (taskMode == TRIAL || taskMode == WINDOW || taskMode == OMISSION) {
+     if (trialState != TRIAL_RUNNING) return;
+     if (id == 1) trialLever1++; else trialLever2++;
+@@ -599,6 +838,44 @@ bool parseOmissionSettings(const char *text, unsigned long values[5]) {
+          values[4] >= 31 && values[4] <= 20000;
+ }
+ 
++bool parseRiSettings(const char *text, unsigned long values[2]) {
++  const unsigned long maxValue = 2147483646UL;
++  for (byte i = 0; i < 2; i++) {
++    if (*text < '0' || *text > '9') return false;
++    unsigned long n = 0;
++    while (*text >= '0' && *text <= '9') {
++      unsigned long digit = *text++ - '0';
++      if (n > (maxValue - digit) / 10UL) return false;
++      n = n * 10UL + digit;
++    }
++    values[i] = n;
++    if (i < 1) { if (*text++ != ',') return false; }
++    else if (*text != '\0') return false;
++  }
++  return values[0] >= 100 && values[0] <= trialWindowMs && values[1] >= 1;
++}
++
++bool parseViSettings(const char *text, unsigned long values[6]) {
++  const unsigned long maxValue = 2147483646UL;
++  for (byte i = 0; i < 6; i++) {
++    if (*text < '0' || *text > '9') return false;
++    unsigned long n = 0;
++    while (*text >= '0' && *text <= '9') {
++      unsigned long digit = *text++ - '0';
++      if (n > (maxValue - digit) / 10UL) return false;
++      n = n * 10UL + digit;
++    }
++    values[i] = n;
++    if (i < 5) { if (*text++ != ',') return false; }
++    else if (*text != '\0') return false;
++  }
++  return values[0] >= 1000 && values[0] <= 3600000UL &&
++         values[1] <= values[0] &&
++         values[2] >= 31 && values[2] <= 20000 &&
++         values[3] <= values[0] && values[4] <= 3600000UL &&
++         values[5] >= 1;
++}
++
+ bool parseBatchQuery(const char *text, uint32_t values[2], byte fields) {
+   const uint32_t maxValue = UINT32_MAX;
+   for (byte i = 0; i < fields; i++) {
+@@ -698,7 +975,9 @@ void handleCommand() {
+   if (strncmp(commandBuffer, "GET_CONTEXT,", 12) == 0) {
+     if (!batchQuery(commandBuffer + 12, queryValues, 1)) return;
+     Serial.print(F("CONTEXT,")); Serial.print(batchSnapshot.trial);
+-    Serial.print(','); Serial.print(batchSnapshot.mode == WINDOW ? F("WINDOW") : F("TRIAL"));
++    Serial.print(',');
++    Serial.print(batchSnapshot.mode == WINDOW ? F("WINDOW") :
++                 (batchSnapshot.mode == RI ? F("RI") : F("TRIAL")));
+     Serial.print(','); Serial.print(activeName(batchSnapshot.selected));
+     Serial.print(','); Serial.println(solenoidMs);
+     return;
+@@ -736,7 +1015,7 @@ void handleCommand() {
+   if (strncmp(commandBuffer, "SET_PRESS_LOG,", 14) == 0) {
+     const char *value = commandBuffer + 14;
+     if (strcmp(value, "BATCH") == 0) {
+-      if (taskMode != TRIAL && taskMode != WINDOW) {
++      if (!batchTask()) {
+         Serial.println(F("ERROR,BATCH_REQUIRES_TRIAL")); return;
+       }
+       batchLogging = true; omissionPressEvents = false;
+@@ -758,6 +1037,8 @@ void handleCommand() {
+     else if (strcmp(value, "TRIAL") == 0) taskMode = TRIAL;
+     else if (strcmp(value, "WINDOW") == 0) taskMode = WINDOW;
+     else if (strcmp(value, "OMISSION") == 0) taskMode = OMISSION;
++    else if (strcmp(value, "VI") == 0) taskMode = VI;
++    else if (strcmp(value, "RI") == 0) taskMode = RI;
+     else { Serial.println(F("ERROR,INVALID_TASK")); return; }
+     batchLogging = false; omissionPressEvents = false; // Optional logs require explicit opt-in.
+     Serial.print(F("ACK_TASK,")); Serial.println(value);
+@@ -775,6 +1056,7 @@ void handleCommand() {
+     }
+     trialWindowMs = values[0]; trialPauseMs = values[1];
+     windowConfigured = false; // Revalidate window bounds after any duration change.
++    riConfigured = false;     // The RI mean is bounded by the trial cap.
+     buzzerMs = values[2]; buzzerHz = values[3];
+     Serial.print(F("ACK_TRIAL,"));
+     for (byte i = 0; i < 4; i++) {
+@@ -811,6 +1093,30 @@ void handleCommand() {
+       Serial.print(values[i]);
+       if (i < 4) Serial.print(','); else Serial.println();
+     }
++  } else if (strncmp(commandBuffer, "SET_RI,", 7) == 0) {
++    unsigned long values[2];
++    if (!parseRiSettings(commandBuffer + 7, values)) {
++      Serial.println(F("ERROR,INVALID_RI_SETTINGS")); return;
++    }
++    riMeanIntervalMs = values[0];
++    riSeed = values[1];
++    riConfigured = true;
++    Serial.print(F("ACK_RI,"));
++    Serial.print(values[0]); Serial.print(',');
++    Serial.println(values[1]);
++  } else if (strncmp(commandBuffer, "SET_VI,", 7) == 0) {
++    unsigned long values[6];
++    if (!parseViSettings(commandBuffer + 7, values)) {
++      Serial.println(F("ERROR,INVALID_VI_SETTINGS")); return;
++    }
++    viIntervalMs = values[0]; viToneMs = values[1]; viToneHz = values[2];
++    viRewardDelayMs = values[3]; viTimeoutMs = values[4]; viSeed = values[5];
++    viConfigured = true;
++    Serial.print(F("ACK_VI,"));
++    for (byte i = 0; i < 6; i++) {
++      Serial.print(values[i]);
++      if (i < 5) Serial.print(','); else Serial.println();
++    }
+   } else if (strcmp(commandBuffer, "START") == 0) {
+     if (primeActive) { Serial.println(F("ERROR,PRIME_ACTIVE")); return; }
+     if (batchSnapshot.valid && !batchSnapshot.acknowledged) {
+@@ -823,10 +1129,20 @@ void handleCommand() {
+     if (taskMode == OMISSION && !omissionConfigured) {
+       Serial.println(F("ERROR,CONFIGURE_OMISSION_BEFORE_START")); return;
+     }
++    if (taskMode == VI && !viConfigured) {
++      Serial.println(F("ERROR,CONFIGURE_VI_BEFORE_START")); return;
++    }
++    if (taskMode == RI && !riConfigured) {
++      Serial.println(F("ERROR,CONFIGURE_RI_BEFORE_START")); return;
++    }
+     bool newSession = !sessionActive;
+     if (newSession) {
+       pressNumber = trialNumber = 0;
+-      windowRngState = (uint32_t)windowSeed;
++      windowRngState = (uint32_t)(taskMode == VI ? viSeed :
++                                  (taskMode == RI ? riSeed : windowSeed));
++      viCycle = viPressCount = viRewardsEarned = viValveOpens = 0;
++      viPendingHead = viPendingCount = 0;
++      viRewardTaken = viTimeoutActive = false;
+       queueHead = queueTail = queueCount = 0;
+       lever1.armed = lever2.armed = false;
+       trialState = NO_TRIAL;
+@@ -834,12 +1150,13 @@ void handleCommand() {
+       sessionActive = true;
+     }
+     Serial.println(F("ACK_START"));
+-    if (newSession && taskMode != IMMEDIATE) beginTrial(millis());
++    if (newSession && taskMode == VI) beginViCycle(millis());
++    else if (newSession && taskMode != IMMEDIATE) beginTrial(millis());
+   } else if (strcmp(commandBuffer, "CONTINUE") == 0) {
+     if (batchLogging && (!batchSnapshot.valid || !batchSnapshot.acknowledged)) {
+       Serial.println(F("ERROR,DATA_PENDING")); return;
+     }
+-    if (sessionActive && (taskMode == TRIAL || taskMode == WINDOW) &&
++    if (sessionActive && batchTask() &&
+         (trialState == WAIT_REWARD || trialState == TRIAL_GAP)) {
+       continueRequested = true;
+       Serial.print(F("ACK_CONTINUE,")); Serial.println(trialNumber);
+diff --git a/leverTaskDefaults.m b/leverTaskDefaults.m
+index d78f269..e197fcd 100644
+--- a/leverTaskDefaults.m
++++ b/leverTaskDefaults.m
+@@ -3,7 +3,7 @@ function settings = leverTaskDefaults(taskMode)
+ % Match port, camera, subject and output folder to the local rig before Start.
+ if nargin<1, taskMode = "WINDOW"; end
+ taskMode = upper(string(taskMode));
+-assert(isscalar(taskMode) && ismember(taskMode,["IMMEDIATE","TRIAL","WINDOW","OMISSION"]), ...
++assert(isscalar(taskMode) && ismember(taskMode,["IMMEDIATE","TRIAL","WINDOW","OMISSION","VI","RI"]), ...
+     'Unknown lever task.');
+ settings = struct('taskMode',taskMode,'portName',"COM4",'baudRate',115200, ...
+     'sessionMinutes',40,'readyTimeout',10,'ackTimeout',5,'serialStallGraceSeconds',10, ...
+@@ -12,7 +12,17 @@ settings = struct('taskMode',taskMode,'portName',"COM4",'baudRate',115200, ...
+     'windowStartRangeSeconds',[0 3],'activeWindowLengthRangeSeconds',[12 12], ...
+     'randomSeed',[],'maxWaterDeliveries',Inf,'maxPresses',Inf, ...
+     'omissionIntervalSec',20,'resetDelaySec',1,'interTrialDelaySec',1, ...
++    'viIntervalSec',30,'viToneSeconds',1,'viToneFrequencyHz',8000, ...
++    'viRewardDelaySec',1,'viTimeoutSec',0,'riMeanIntervalSeconds',30, ...
+     'videoFolder',string(pwd),'mouseID',"test",'recordVideo',false, ...
+     'showVideoPreview',false,'videoAdaptor',"winvideo",'videoDevice',1, ...
+     'videoFormat',"Y800_640x480",'cameraFrameRate',"120.0005",'savedVideoFrameRate',113);
++% VI defaults follow Manusky et al. 2026 (Front. Behav. Neurosci. 20:1751553):
++% VI30 (viIntervalSec = 15 for the single VI15 day), 60-min sessions, 1 s 8 kHz
++% tone at the rewarded press, reward at tone offset. viTimeoutSec = 0 matches
++% the 2025 REACHER operant_VI sketch, which applied no post-reward timeout.
++if taskMode=="VI", settings.sessionMinutes = 60; end
++% RI (random interval with a trial-start buzzer): trialSeconds is the trial cap,
++% the truncation point of the exponential arming latency. Keep it >= 4x the mean.
++if taskMode=="RI", settings.trialSeconds = 120; end
+ end
+diff --git a/leverTaskGUI.m b/leverTaskGUI.m
+index c26c322..ad21cff 100644
+--- a/leverTaskGUI.m
++++ b/leverTaskGUI.m
+@@ -37,8 +37,9 @@ left = uipanel(layout,'Title','2. Select and configure a task');
+ left.Layout.Row = 2; left.Layout.Column = 1;
+ l = uigridlayout(left,[4 1]); l.RowHeight = {30,43,'1x',34}; l.Padding = [8 8 8 8];
+ task = uidropdown(l,'Items',{'Select a task...','Immediate reward after a press', ...
+-    'Buzzer and full-trial response','Random active window','Omission: withhold to earn reward'}, ...
+-    'ItemsData',{'','IMMEDIATE','TRIAL','WINDOW','OMISSION'},'Value','', ...
++    'Buzzer and full-trial response','Random active window','Omission: withhold to earn reward', ...
++    'Variable interval (Manusky et al. 2026)','Random interval with trial-start buzzer'}, ...
++    'ItemsData',{'','IMMEDIATE','TRIAL','WINDOW','OMISSION','VI','RI'},'Value','', ...
+     'ValueChangedFcn',@taskChanged); place(task,1,1);
+ taskDescription = uilabel(l,'Text','Check the hardware above, then select a task.', ...
+     'WordWrap','on'); place(taskDescription,2,1);
+@@ -312,7 +313,7 @@ appendLog('Upload the GUI-capable unified controller before connecting.');
+     end
+     function taskChanged(~,~)
+         if ~isvalid(fig) || closeRequested || running || setupBusy, return; end
+-        previous = current;
++        previous = current; previousMode = selectedMode;
+         if selectedMode~=""
+             try previous = readSettings(); catch, end
+         end
+@@ -320,6 +321,9 @@ appendLog('Upload the GUI-capable unified controller before connecting.');
+         if selectedMode~=""
+             current = leverTaskDefaults(selectedMode);
+             common = {'sessionMinutes','activeLevers','videoFolder','mouseID','outFileBase'};
++            % VI has its own session length (60 min in Manusky et al. 2026);
++            % do not carry a duration into or out of it.
++            if selectedMode=="VI" || previousMode=="VI", common = common(2:end); end
+             for k=1:numel(common)
+                 if isfield(previous,common{k}), current.(common{k}) = previous.(common{k}); end
+             end
+@@ -350,6 +354,22 @@ appendLog('Upload the GUI-capable unified controller before connecting.');
+                 'buzzerSeconds','Buzzer duration (s)','number'; ...
+                 'buzzerFrequencyHz','Buzzer frequency (Hz)','number'}];
+             taskDescription.Text = 'runOmissionLeverSessionVideoRecord.m: a selected-lever press cancels the interval; withholding earns a reward.';
++        elseif selectedMode=="VI"
++            specs = [specs; {'viIntervalSec','Interval T (s): 15 = VI15, 30 = VI30','number'; ...
++                'viToneSeconds','Tone at rewarded press (s)','number'; ...
++                'viToneFrequencyHz','Tone frequency (Hz)','number'; ...
++                'viRewardDelaySec','Press-to-reward delay (s)','number'; ...
++                'viTimeoutSec','Post-reward timeout (s, 0 = off)','number'; ...
++                'randomSeed','Random seed (blank = new)','seed'}];
++            taskDescription.Text = 'runVariableIntervalLeverSession.m: no trials. Once per interval a reward arms at a random time; the next selected press earns tone + reward.';
++        elseif selectedMode=="RI"
++            specs = [specs; {'riMeanIntervalSeconds','Mean arming time (s)','number'; ...
++                'trialSeconds','Trial cap (s); keep >= 4x the mean','number'; ...
++                'interTrialSeconds','Pause after pulse / cap (s)','number'; ...
++                'buzzerSeconds','Trial-start buzzer (s)','number'; ...
++                'buzzerFrequencyHz','Buzzer frequency (Hz)','number'; ...
++                'randomSeed','Random seed (blank = new)','seed'}];
++            taskDescription.Text = 'runRandomIntervalLeverSession.m: buzzer starts each trial; the reward arms silently after an exponential delay; the next selected press delivers water at once.';
+         else
+             specs = [specs; {'trialSeconds','Total trial duration (s)','number'; ...
+                 'interTrialSeconds','Pause after trial / pulse (s)','number'; ...
+diff --git a/runBufferedLeverSession.m b/runBufferedLeverSession.m
+index 6c07319..f1b492a 100644
+--- a/runBufferedLeverSession.m
++++ b/runBufferedLeverSession.m
+@@ -78,8 +78,16 @@ try
+     else
+         assert(numel(pending)==1,'Malformed BATCH_EMPTY response.');
+     end
+-    request("SET_TASK,"+settings.taskMode,"ACK_TASK",settings.ackTimeout, ...
+-        ["ACK_TASK",settings.taskMode]);
++    try
++        request("SET_TASK,"+settings.taskMode,"ACK_TASK",settings.ackTimeout, ...
++            ["ACK_TASK",settings.taskMode]);
++    catch taskError
++        if settings.taskMode=="RI" && contains(string(taskError.message),"INVALID_TASK")
++            error('LeverBatch:Firmware', ...
++                'This controller has no RI task. Upload the updated leverTaskControllerWindow.ino.');
++        end
++        rethrow(taskError);
++    end
+     request("SET_ACTIVE,"+settings.activeLevers,"ACK_ACTIVE",settings.ackTimeout, ...
+         ["ACK_ACTIVE",settings.activeLevers]);
+     trialMs = round(1000*[settings.trialSeconds settings.interTrialSeconds settings.buzzerSeconds]);
+@@ -90,6 +98,19 @@ try
+             settings.windowStartRangeMs(2),settings.windowLengthRangeMs(1), ...
+             settings.windowLengthRangeMs(2),settings.sessionRandomSeed);
+         request("SET_WINDOW,"+values,"ACK_WINDOW",settings.ackTimeout,split("ACK_WINDOW,"+values,","));
++    elseif settings.taskMode=="RI"
++        values = sprintf('%d,%d',settings.riMeanIntervalMs,settings.sessionRandomSeed);
++        request("SET_RI,"+values,"ACK_RI",settings.ackTimeout,split("ACK_RI,"+values,","));
++        % Truncation at the cap is the only departure from a flat arming hazard.
++        capRatio = settings.trialSeconds/settings.riMeanIntervalSeconds;
++        note = sprintf(['RI: mean %g s, cap %g s (%.1fx the mean); about %.1f%% of trials ' ...
++            'reach the cap before arming. Seed %d.'],settings.riMeanIntervalSeconds, ...
++            settings.trialSeconds,capRatio,100*exp(-capRatio),settings.sessionRandomSeed);
++        fprintf('%s\n',note); reportStatus(note);
++        if capRatio<4
++            warning('LeverBatch:RiTruncation', ...
++                'trialSeconds is only %.1fx the RI mean; use 4x or more to keep the hazard flat.',capRatio);
++        end
+     end
+     enabled = request("SET_PRESS_LOG,BATCH","ACK_PRESS_LOG",settings.ackTimeout);
+     assert(numel(enabled)==4 && enabled(2)=="BATCH",'Matching BATCH firmware is required.');
+@@ -133,13 +154,23 @@ try
+                 actualLength>=settings.windowLengthRangeMs(1) && ...
+                 actualLength<=settings.windowLengthRangeMs(2) && ...
+                 snapshot.WindowEndMs<=plannedTrialMs,'Window metadata disagrees with acknowledged settings.');
++        elseif settings.taskMode=="RI"
++            assert(snapshot.WindowStartMs<=plannedTrialMs && snapshot.WindowEndMs==plannedTrialMs, ...
++                'RI arming latency or cap disagrees with acknowledged settings.');
+         else
+             assert(snapshot.WindowStartMs==0 && snapshot.WindowEndMs==plannedTrialMs, ...
+                 'Full-trial window disagrees with acknowledged settings.');
+         end
+         if snapshot.Completed
+-            assert(mod(snapshot.ArduinoEndMs-snapshot.ArduinoStartMs,2^32)>=plannedTrialMs, ...
+-                'Completed trial ended before its configured duration.');
++            actualTrialMs = mod(snapshot.ArduinoEndMs-snapshot.ArduinoStartMs,2^32);
++            if settings.taskMode=="RI" && snapshot.WaterDelivered
++                % A rewarded RI trial ends at its harvesting press.
++                assert(actualTrialMs>=snapshot.WindowStartMs && actualTrialMs<plannedTrialMs, ...
++                    'Rewarded RI trial did not end at a harvest between arming and the cap.');
++            else
++                assert(actualTrialMs>=plannedTrialMs, ...
++                    'Completed trial ended before its configured duration.');
++            end
+         end
+         if isnan(firstTrialArduinoMs), firstTrialArduinoMs = snapshot.ArduinoStartMs; end
+         [row,events,info] = decodeBufferedLeverTrial(snapshot,firstTrialArduinoMs);
+@@ -170,6 +201,17 @@ try
+         fprintf('Trial %d: presses=%d, eligible=%d, reward=%d, saved=%d, dropped=%d.\n', ...
+             snapshot.Trial,row.PressCount,row.ActivePresses,row.WaterDelivered, ...
+             row.CapturedPresses,row.DroppedPresses);
++        if settings.taskMode=="RI"
++            if ~row.ScheduleArmed, armText = "never armed (draw exceeded the cap)";
++            elseif row.WaterDelivered
++                armText = sprintf("armed at %.1f s, harvested %.1f s later after %d earlier presses", ...
++                    row.ArmOffsetMs/1000,row.CollectionLatencyMs/1000,row.PreArmPresses);
++            else
++                armText = sprintf("armed at %.1f s, not harvested",row.ArmOffsetMs/1000);
++            end
++            fprintf('Trial %d: %s.\n',snapshot.Trial,armText);
++            reportStatus(sprintf('Trial %d: %s.',snapshot.Trial,armText));
++        end
+         if snapshot.DroppedPresses>0
+             session.StopReason = "Device press-buffer overflow";
+             stopController(); break;
+@@ -401,6 +443,14 @@ reportStatus("Session stopped. Output: "+string(folder));
+             payload.sessionWindowLengthRangeSeconds = settings.windowLengthRangeMs/1000;
+             payload.sessionRandomSeed = settings.sessionRandomSeed;
+             payload.sessionMaxWaterDeliveries = settings.maxWaterDeliveries;
++        elseif settings.taskMode=="RI"
++            payload.sessionRiMeanIntervalSeconds = settings.riMeanIntervalSeconds;
++            payload.sessionRandomSeed = settings.sessionRandomSeed;
++            payload.sessionMaxWaterDeliveries = settings.maxWaterDeliveries;
++            payload.sessionExpectedUnarmedFraction = exp(-settings.trialSeconds/settings.riMeanIntervalSeconds);
++            payload.riInfo = struct('Schedule',"Buzzer at trial onset; arming latency exponential with mean riMeanIntervalSeconds, truncated at trialSeconds; silent arming; first selected press at/after arming opens the valve at once and ends the trial", ...
++                'Columns',"ArmOffsetMs = arming latency (= cap when never armed); HarvestOffsetMs = rewarded press; CollectionLatencyMs = harvest - arming; WindowStartMs/WindowEndMs = arming latency/cap", ...
++                'PressPhases',"PREARM = before arming; ARMED = at/after arming; Qualifying = the harvesting press");
+         end
+         durableSave(matFile,payload);
+     end
+@@ -466,7 +516,7 @@ function durableSave(filename,payload)
+ end
+ function c = validateSettings(c)
+     c.taskMode = string(c.taskMode); c.activeLevers = upper(strtrim(string(c.activeLevers)));
+-    assert(ismember(c.taskMode,["TRIAL","WINDOW"]),'Batch mode supports TRIAL and WINDOW.');
++    assert(ismember(c.taskMode,["TRIAL","WINDOW","RI"]),'Batch mode supports TRIAL, WINDOW and RI.');
+     assert(isscalar(c.activeLevers) && ismember(c.activeLevers,["LEVER1","LEVER2","BOTH"]),'Invalid active levers.');
+     assert(c.saveResults,'Batch mode requires saveResults=true for checkpoint-before-ACK.');
+     assert(c.baudRate==115200,'Firmware baud rate must be 115200.');
+@@ -489,6 +539,19 @@ function c = validateSettings(c)
+         validateattributes(c.videoDevice,{'numeric'},{'scalar','integer','positive'});
+         validateattributes(c.savedVideoFrameRate,{'numeric'},{'scalar','finite','positive'});
+     end
++    if c.taskMode=="RI"
++        % trialSeconds is the cap (truncation point); the mean cannot exceed it.
++        validateattributes(c.riMeanIntervalSeconds,{'numeric'},{'scalar','finite','>=',0.1,'<=',c.trialSeconds});
++        c.riMeanIntervalSeconds = round(1000*c.riMeanIntervalSeconds)/1000;
++        c.riMeanIntervalMs = round(1000*c.riMeanIntervalSeconds);
++        if ~isfield(c,'randomSeed'), c.randomSeed = []; end
++        if isempty(c.randomSeed)
++            old = rng; rng('shuffle'); c.sessionRandomSeed = randi(2147483646); rng(old);
++        else
++            validateattributes(c.randomSeed,{'numeric'},{'scalar','integer','>=',1,'<=',2147483646});
++            c.sessionRandomSeed = double(c.randomSeed);
++        end
++    end
+     if c.taskMode=="WINDOW"
+         validateattributes(c.windowStartRangeSeconds,{'numeric'},{'row','numel',2,'finite','nonnegative'});
+         validateattributes(c.activeWindowLengthRangeSeconds,{'numeric'},{'row','numel',2,'finite','>=',0.001});
+diff --git a/runLeverTaskSession.m b/runLeverTaskSession.m
+index c3940c5..7abab82 100644
+--- a/runLeverTaskSession.m
++++ b/runLeverTaskSession.m
+@@ -3,13 +3,13 @@ function [results,pressEvents,session] = runLeverTaskSession(settings)
+ assert(isstruct(settings) && isscalar(settings) && isfield(settings,'taskMode'), ...
+     'Supply a scalar settings structure with a taskMode.');
+ mode = upper(string(settings.taskMode));
+-assert(isscalar(mode) && ismember(mode,["IMMEDIATE","TRIAL","WINDOW","OMISSION"]), ...
++assert(isscalar(mode) && ismember(mode,["IMMEDIATE","TRIAL","WINDOW","OMISSION","VI","RI"]), ...
+     'Unknown lever task.');
+ defaults = leverTaskDefaults(mode);
+ names = fieldnames(settings);
+ for k=1:numel(names), defaults.(names{k}) = settings.(names{k}); end
+ settings = defaults; settings.taskMode = mode;
+-if ismember(mode,["TRIAL","WINDOW"])
++if ismember(mode,["TRIAL","WINDOW","RI"])
+     [results,pressEvents,session] = runBufferedLeverSession(settings);
+ else
+     [results,pressEvents,session] = runLiveLeverSession(settings);
+diff --git a/runLiveLeverSession.m b/runLiveLeverSession.m
+index 4bffc8b..a13cfe9 100644
+--- a/runLiveLeverSession.m
++++ b/runLiveLeverSession.m
+@@ -1,5 +1,10 @@
+ function [results,pressEvents,session] = runLiveLeverSession(settings)
+-% IMMEDIATE/OMISSION sessions for the unified buffered/GUI controller.
++% IMMEDIATE/OMISSION/VI sessions for the unified buffered/GUI controller.
++% VI is the free-running variable-interval schedule of Manusky et al. 2026
++% (REACHER operant_VI): results has one row per cycle, pressEvents one row per
++% press of either lever (Phase REWARD/EARLY/LATE/TIMEOUT/UNSELECTED), and the
++% MAT file also holds viSchedule (cycle onsets, availability offsets) and
++% viRewards (rewarded press and valve-opening times).
+ % Detection times come from Arduino millis(), never from MATLAB receipt time.
+ % Host count caps request STOP after parsing. Already queued records and an
+ % already-started reward pulse are drained; these caps are not exact hardware
+@@ -8,6 +13,13 @@ function [results,pressEvents,session] = runLiveLeverSession(settings)
+ s = []; rx = ''; serialLog = -1; sessionClock = []; checkpointClock = [];
+ stopAcknowledged = false; originMs = NaN; bytesReceived = 0; linesReceived = 0;
+ currentTrial = 0; currentStartMs = NaN; currentReward = false; lastPressNumber = 0;
++viIntervalMs = NaN; viRewardDelayMs = NaN; viOffsetMs = NaN; viCyclePresses = 0;
++viCycleActive = 0; viValveOpens = 0; viEnded = false;
++viSchedule = emptyViSchedule(); viRewards = emptyViRewards();
++if settings.taskMode=="VI"
++    viIntervalMs = round(1000*settings.viIntervalSec);
++    viRewardDelayMs = round(1000*settings.viRewardDelaySec);
++end
+ resources = containers.Map('KeyType','char','ValueType','any');
+ resources('Serial') = []; resources('Video') = []; resources('Writer') = [];
+ resources('SerialLog') = -1; resources('StopAcknowledged') = false;
+@@ -49,7 +61,15 @@ try
+         'Upload the GUI-compatible unified leverTaskControllerWindow.ino.');
+     pulse = unsignedValues(capabilities(3)); assert(pulse>0,'Invalid device valve duration.');
+     session.DeviceSolenoidMs = pulse;
+-    request("SET_TASK,"+settings.taskMode,"ACK_TASK",["ACK_TASK",settings.taskMode]);
++    try
++        request("SET_TASK,"+settings.taskMode,"ACK_TASK",["ACK_TASK",settings.taskMode]);
++    catch taskError
++        if settings.taskMode=="VI" && contains(string(taskError.message),"INVALID_TASK")
++            error('LeverLive:Firmware', ...
++                'This controller has no VI task. Upload the updated leverTaskControllerWindow.ino.');
++        end
++        rethrow(taskError);
++    end
+     request("SET_ACTIVE,"+settings.activeLevers,"ACK_ACTIVE",["ACK_ACTIVE",settings.activeLevers]);
+     if settings.taskMode=="OMISSION"
+         values = sprintf('%d,%d,%d,%d,%d',round(1000*settings.omissionIntervalSec), ...
+@@ -57,6 +77,12 @@ try
+             round(1000*settings.buzzerSeconds),settings.buzzerFrequencyHz);
+         request("SET_OMISSION,"+values,"ACK_OMISSION",split("ACK_OMISSION,"+values,","));
+         request("SET_PRESS_LOG,EVENTS","ACK_PRESS_LOG",["ACK_PRESS_LOG","EVENTS"]);
++    elseif settings.taskMode=="VI"
++        values = sprintf('%d,%d,%d,%d,%d,%d',viIntervalMs,round(1000*settings.viToneSeconds), ...
++            settings.viToneFrequencyHz,viRewardDelayMs,round(1000*settings.viTimeoutSec), ...
++            settings.sessionRandomSeed);
++        request("SET_VI,"+values,"ACK_VI",split("ACK_VI,"+values,","));
++        request("SET_PRESS_LOG,OFF","ACK_PRESS_LOG",["ACK_PRESS_LOG","OFF"]);
+     else
+         request("SET_PRESS_LOG,OFF","ACK_PRESS_LOG",["ACK_PRESS_LOG","OFF"]);
+     end
+@@ -80,6 +106,11 @@ try
+     stopAcknowledged = false;
+     request("START","ACK_START","ACK_START");
+     emit(settings.taskMode+" session started.");
++    if settings.taskMode=="VI"
++        emit(sprintf('VI%g: tone %g s at %d Hz, reward %g s after the press, timeout %g s, seed %d.', ...
++            settings.viIntervalSec,settings.viToneSeconds,settings.viToneFrequencyHz, ...
++            settings.viRewardDelaySec,settings.viTimeoutSec,settings.sessionRandomSeed));
++    end
+     checkpoint();
+     while true
+         drawnow limitrate;
+@@ -114,10 +145,22 @@ releaseLiveResources(resources,settings.recordVideo); s = []; serialLog = -1;
+ clear cleanup;
+ session.End = datetime('now'); session.StopAcknowledged = stopAcknowledged;
+ session.SerialBytes = bytesReceived; session.SerialLines = linesReceived;
++if settings.taskMode=="VI"
++    if currentTrial>0 && ~viEnded
++        % The controller always sends VI_END when it stops a running VI session.
++        finishViCycle(NaN,false);
++        session.Error = strtrim(session.Error+" VI_END summary was not received; counts are unverified.");
++    end
++    session.ViSchedule = viSchedule; session.ViRewards = viRewards;
++end
+ try
+     checkpoint();
+     if width(results)>0, writetable(results,fullfile(folder,settings.outFileBase+"_trials.csv")); end
+     if width(pressEvents)>0, writetable(pressEvents,fullfile(folder,settings.outFileBase+"_presses.csv")); end
++    if settings.taskMode=="VI"
++        writetable(viSchedule,fullfile(folder,settings.outFileBase+"_vi_cycles.csv"));
++        writetable(viRewards,fullfile(folder,settings.outFileBase+"_vi_rewards.csv"));
++    end
+ catch exportError
+     session.Error = session.Error+" Export: "+string(exportError.message);
+     warning('LeverLive:Export','Export failed: %s',exportError.message);
+@@ -142,11 +185,15 @@ if session.Error~="", emit("Session error: "+session.Error); end
+         reason = "";
+         if wantsStop(), reason = "User requested stop";
+         elseif toc(sessionClock)>=settings.sessionMinutes*60, reason = "Session time limit";
+-        elseif sum(results.WaterDelivered)>=settings.maxWaterDeliveries, reason = "Water delivery cap";
++        elseif waterCount()>=settings.maxWaterDeliveries, reason = "Water delivery cap";
+         elseif settings.taskMode=="IMMEDIATE" && sum(results.ActivePresses)>=settings.maxPresses
+             reason = "Active press cap";
+         end
+     end
++    function count = waterCount()
++        % VI rewards are counted when the valve opens, not when a cycle closes.
++        if settings.taskMode=="VI", count = viValveOpens; else, count = sum(results.WaterDelivered); end
++    end
+     function tokens = request(command,prefix,exact)
+         if nargin<3, exact = strings(0,1); end
+         writeline(s,command); tokens = waitReply(prefix,settings.ackTimeout,false);
+@@ -261,12 +308,97 @@ if session.Error~="", emit("Session error: "+session.Error); end
+             appendResult(id,currentStartMs,endMs,count,activeCount,double(currentReward),outcome~="ABORT",outcome);
+             emit(sprintf('Omission interval %d: %s, presses=%d.',id,outcome,count));
+             currentTrial = 0; currentStartMs = NaN; currentReward = false;
++        elseif kind=="VI_CYCLE"
++            assert(settings.taskMode=="VI" && numel(tokens)==4,'Unexpected VI cycle record.');
++            v = unsignedValues(tokens(2:end));
++            assert(~viEnded && v(1)==currentTrial+1 && v(3)<viIntervalMs,'Invalid or missing VI cycle record.');
++            if currentTrial>0
++                assert(mod(v(2)-currentStartMs,2^32)>=viIntervalMs,'A VI cycle ended early.');
++                finishViCycle(v(2),true);
++            end
++            currentTrial = v(1); currentStartMs = v(2); viOffsetMs = v(3);
++            currentReward = false; viCyclePresses = 0; viCycleActive = 0;
++            if isnan(originMs), originMs = currentStartMs; end
++            row = table(v(1),v(2),v(3),mod(v(2)+v(3),2^32),mod(v(2)-originMs,2^32)/1000,datetime('now'), ...
++                'VariableNames',viSchedule.Properties.VariableNames);
++            viSchedule = [viSchedule;row];
++        elseif kind=="VI_PRESS"
++            assert(settings.taskMode=="VI" && numel(tokens)==6,'Unexpected VI press record.');
++            v = unsignedValues(tokens([2 3 5 6])); phase = tokens(4);
++            assert(~viEnded && currentTrial>0 && v(1)==lastPressNumber+1 && ismember(v(2),[1 2]) && ...
++                v(3)==currentTrial && ismember(phase,["REWARD","EARLY","LATE","TIMEOUT","UNSELECTED"]), ...
++                'Invalid or missing VI press record.');
++            lastPressNumber = v(1); selected = selectedLever(v(2));
++            elapsed = mod(v(4)-currentStartMs,2^32);
++            assert(elapsed<viIntervalMs,'A VI press lies outside its cycle.');
++            assert((phase=="UNSELECTED")==~selected,'VI press class contradicts the lever selection.');
++            if phase=="REWARD"
++                assert(~currentReward && elapsed>=viOffsetMs,'VI reward contradicts the schedule.');
++                currentReward = true;
++            elseif phase=="EARLY"
++                assert(~currentReward && elapsed<viOffsetMs,'VI early press contradicts the schedule.');
++            elseif phase=="LATE"
++                assert(currentReward,'VI late press precedes the reward of its cycle.');
++            end
++            viCyclePresses = viCyclePresses+1; viCycleActive = viCycleActive+double(selected);
++            appendEvent(v(3),v(2),v(4),elapsed,true,selected,phase=="REWARD",phase,v(1));
++            if phase=="REWARD"
++                emit(sprintf('VI cycle %d: press %d on lever %d earned the reward.',v(3),v(1),v(2)));
++            end
++        elseif kind=="VI_REWARD"
++            assert(settings.taskMode=="VI" && numel(tokens)==6,'Unexpected VI reward record.');
++            v = unsignedValues(tokens(2:end));
++            match = pressEvents.PressNumber==v(2);
++            assert(v(1)==viValveOpens+1 && sum(match)==1 && ~ismember(v(2),viRewards.PressNumber), ...
++                'Invalid, missing or duplicate VI reward record.');
++            assert(pressEvents.Qualifying(match) && pressEvents.Trial(match)==v(3) && ...
++                pressEvents.ArduinoMs(match)==v(4),'VI reward does not match a rewarded press.');
++            delay = mod(v(5)-v(4),2^32);
++            assert(delay>=viRewardDelayMs,'VI valve opened before the configured reward delay.');
++            viValveOpens = v(1);
++            row = table(v(1),v(2),v(3),v(4),v(5),delay,true,datetime('now'), ...
++                'VariableNames',viRewards.Properties.VariableNames);
++            viRewards = [viRewards;row];
++        elseif kind=="VI_REWARD_CANCELLED"
++            assert(settings.taskMode=="VI" && numel(tokens)==4,'Unexpected VI cancellation record.');
++            v = unsignedValues(tokens(2:end));
++            match = pressEvents.PressNumber==v(1);
++            assert(sum(match)==1 && pressEvents.Qualifying(match) && pressEvents.Trial(match)==v(2) && ...
++                pressEvents.ArduinoMs(match)==v(3) && ~ismember(v(1),viRewards.PressNumber), ...
++                'VI cancellation does not match a pending reward.');
++            row = table(NaN,v(1),v(2),v(3),NaN,NaN,false,datetime('now'), ...
++                'VariableNames',viRewards.Properties.VariableNames);
++            viRewards = [viRewards;row];
++            emit(sprintf('VI: reward for press %d was cancelled by STOP before the valve opened.',v(1)));
++        elseif kind=="VI_END"
++            assert(settings.taskMode=="VI" && numel(tokens)==7,'Unexpected VI summary record.');
++            v = unsignedValues(tokens(2:end));
++            assert(~viEnded && currentTrial>0 && v(1)==currentTrial,'Invalid VI summary record.');
++            finishViCycle(v(2),false);
++            earned = sum(pressEvents.Qualifying); cancelled = sum(~viRewards.Delivered);
++            assert(v(3)==height(pressEvents) && v(4)==earned && v(5)==viValveOpens && ...
++                v(6)==cancelled && earned==viValveOpens+cancelled, ...
++                'VI controller summary differs from the received records.');
++            % A cycle's WaterDelivered means its earned reward reached the valve.
++            results.WaterDelivered(ismember(results.Trial,viRewards.Cycle(~viRewards.Delivered))) = 0;
++            viEnded = true;
++            emit(sprintf('VI session: %d cycles, %d presses, %d rewards delivered, %d cancelled.', ...
++                v(1),v(3),v(5),v(6)));
+         elseif kind=="ACK_STOP"
+             stopAcknowledged = true;
+         else
+             error('LeverLive:Record','Unexpected session record: %s',join(tokens,","));
+         end
+     end
++    function finishViCycle(endMs,completed)
++        % EARNED: a press collected this cycle's reward. MISSED: it went uncollected.
++        if currentReward, outcome = "EARNED"; else, outcome = "MISSED"; end
++        appendResult(currentTrial,currentStartMs,endMs,viCyclePresses,viCycleActive, ...
++            double(currentReward),completed,outcome);
++        emit(sprintf('VI cycle %d: %s, presses=%d.',currentTrial,outcome,viCyclePresses));
++        currentTrial = 0; currentStartMs = NaN; currentReward = false;
++        viCyclePresses = 0; viCycleActive = 0;
++    end
+     function selected = selectedLever(id)
+         assert(ismember(id,[1 2]),'Invalid lever ID.');
+         selected = settings.activeLevers=="BOTH" || settings.activeLevers=="LEVER"+string(id);
+@@ -284,17 +416,31 @@ if session.Error~="", emit("Session error: "+session.Error); end
+     end
+     function checkpoint()
+         session.SerialBytes = bytesReceived; session.SerialLines = linesReceived;
++        scope = "IMMEDIATE: session detections; OMISSION: both levers during intervals";
++        origin = "First interval onset or first immediate press";
++        qualifying = "IMMEDIATE: selected reward-eligible lever; OMISSION: always false";
++        if settings.taskMode=="VI"
++            scope = "VI: every debounced press of both levers from START to STOP";
++            origin = "Onset of VI cycle 1 (START)";
++            qualifying = "VI: the one press per cycle that earned the reward (Phase REWARD)";
++        end
+         pressEventInfo = struct('ProtocolVersion',3,'Transport',"LIVE",'Enabled',true, ...
+             'MessagesValid',session.Error=="",'TimestampResolutionMs',1,'DebounceMs',10, ...
+             'SessionStartArduinoMs',originMs,'ClockOriginValid',isfinite(originMs), ...
+-            'CaptureScope',"IMMEDIATE: session detections; OMISSION: both levers during intervals", ...
+-            'SessionClockOrigin',"First interval onset or first immediate press", ...
++            'CaptureScope',scope,'SessionClockOrigin',origin, ...
+             'HostTimeMeaning',"HostReceivedAt is receipt time, not event or video synchronization", ...
+-            'QualifyingMeaning',"IMMEDIATE: selected reward-eligible lever; OMISSION: always false", ...
++            'QualifyingMeaning',qualifying, ...
+             'DeviceSolenoidMs',session.DeviceSolenoidMs,'StopAcknowledged',stopAcknowledged);
+         payload = struct('results',results,'pressEvents',pressEvents,'pressEventInfo',pressEventInfo, ...
+             'session',session,'settings',settings,'sessionStart',session.Start, ...
+             'actualSessionEnd',session.End,'stopAcknowledged',stopAcknowledged,'stopReason',session.StopReason);
++        if settings.taskMode=="VI"
++            payload.viSchedule = viSchedule; payload.viRewards = viRewards;
++            payload.viInfo = struct('Schedule',"Back-to-back cycles of viIntervalSec; availability onset uniform in [0, interval) ms; hold to cycle end; one reward per cycle", ...
++                'ResultsRows',"One per cycle; WaterDelivered = the cycle's earned reward reached the valve", ...
++                'Source',"Manusky et al. 2026, doi:10.3389/fnbeh.2026.1751553; Otis-Lab-MUSC REACHER operant_VI", ...
++                'ValveOpensReceived',viValveOpens,'SummaryReceived',viEnded);
++        end
+         liveDurableSave(matFile,payload);
+     end
+     function recoverRetainedBatch()
+@@ -345,7 +491,7 @@ for name = ["ShouldStopFcn","StatusFcn"]
+     end
+ end
+ c.taskMode = string(c.taskMode); c.activeLevers = upper(strtrim(string(c.activeLevers)));
+-assert(ismember(c.taskMode,["IMMEDIATE","OMISSION"]),'Live runner supports IMMEDIATE and OMISSION.');
++assert(ismember(c.taskMode,["IMMEDIATE","OMISSION","VI"]),'Live runner supports IMMEDIATE, OMISSION and VI.');
+ assert(isscalar(c.activeLevers) && ismember(c.activeLevers,["BOTH","LEVER1","LEVER2"]),'Invalid active levers.');
+ assert(c.saveResults,'Live sessions require saveResults=true.');
+ assert(c.baudRate==115200,'Unified firmware uses 115200 baud.');
+@@ -371,11 +517,37 @@ if c.taskMode=="OMISSION"
+         c.(name) = round(1000*c.(name))/1000;
+     end
+ end
++if c.taskMode=="VI"
++    validateattributes(c.viIntervalSec,{'numeric'},{'scalar','finite','>=',1,'<=',3600});
++    validateattributes(c.viToneSeconds,{'numeric'},{'scalar','finite','>=',0,'<=',c.viIntervalSec});
++    validateattributes(c.viToneFrequencyHz,{'numeric'},{'scalar','integer','>=',31,'<=',20000});
++    validateattributes(c.viRewardDelaySec,{'numeric'},{'scalar','finite','>=',0,'<=',c.viIntervalSec});
++    validateattributes(c.viTimeoutSec,{'numeric'},{'scalar','finite','>=',0,'<=',3600});
++    for name = ["viIntervalSec","viToneSeconds","viRewardDelaySec","viTimeoutSec"]
++        c.(name) = round(1000*c.(name))/1000;
++    end
++    if ~isfield(c,'randomSeed'), c.randomSeed = []; end
++    if isempty(c.randomSeed)
++        old = rng; rng('shuffle'); c.sessionRandomSeed = randi(2147483646); rng(old);
++    else
++        validateattributes(c.randomSeed,{'numeric'},{'scalar','integer','>=',1,'<=',2147483646});
++        c.sessionRandomSeed = double(c.randomSeed);
++    end
++end
+ if c.recordVideo || c.showVideoPreview
+     validateattributes(c.videoDevice,{'numeric'},{'scalar','integer','positive'});
+     validateattributes(c.savedVideoFrameRate,{'numeric'},{'scalar','finite','positive'});
+ end
+ end
++function t = emptyViSchedule()
++t = table(zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),NaT(0,1),'VariableNames', ...
++    {'Cycle','ArduinoStartMs','AvailableOffsetMs','AvailableArduinoMs','SessionTimeSeconds','HostReceivedAt'});
++end
++function t = emptyViRewards()
++t = table(zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),false(0,1),NaT(0,1), ...
++    'VariableNames',{'RewardNumber','PressNumber','Cycle','PressArduinoMs','ValveOpenArduinoMs', ...
++    'PressToValveMs','Delivered','HostReceivedAt'});
++end
+ function t = emptyLiveResults()
+ t = table(zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1), ...
+     false(0,1),strings(0,1),NaT(0,1),'VariableNames', ...
+diff --git a/runRandomIntervalLeverSession.m b/runRandomIntervalLeverSession.m
+new file mode 100644
+index 0000000..35647e6
+--- /dev/null
++++ b/runRandomIntervalLeverSession.m
+@@ -0,0 +1,60 @@
++%% runRandomIntervalLeverSession.m
++% RANDOM-INTERVAL (RI) SCHEDULE WITH A TRIAL-ONSET BUZZER
++% Uses this branch's shared leverTaskControllerWindow.ino (task RI) and the
++% trial-buffered runner; it replaces the earlier standalone script that needed
++% leverTaskControllerRI.ino. Click through USER SETTINGS, VIDEO SETTINGS, RUN SESSION.
++%
++% Each trial starts with a buzzer. The firmware draws the arming latency from
++% an exponential distribution with mean riMeanIntervalSeconds, truncated at
++% trialSeconds. Arming is SILENT. The first fresh press of the selected lever
++% at or after arming delivers water IMMEDIATELY and ends the trial. Presses
++% before arming have no programmed consequence and do NOT reset the timer.
++% Once armed, availability persists until trial end (no limited hold).
++% A trial that reaches trialSeconds unharvested ends with no reward.
++%
++% Because the exponential is memoryless, the momentary probability of arming
++% is constant throughout the trial: the buzzer marks the start of an interval
++% without making its end predictable. Truncation at trialSeconds is the only
++% departure from a flat hazard, so keep trialSeconds >= 4x the mean.
++%
++% In-trial press times of both levers are buffered on the board and read out
++% after each trial; between-trial presses are ignored and not timestamped.
++% WaterDelivered is a valve command, not measured water flow.
++clear; clc;
++
++%% ===================== USER SETTINGS =====================
++settings = leverTaskDefaults("RI");
++settings.portName = "COM4";          % <-- change to your Arduino's port
++settings.sessionMinutes = 40;        % total session duration (minutes)
++settings.activeLevers = "LEVER2";    % "BOTH", "LEVER1", or "LEVER2"
++settings.riMeanIntervalSeconds = 30; % RI mean: 15 for early training, then 30, then 60
++settings.trialSeconds = 120;         % Maximum trial duration = truncation point; keep >= 4x the mean
++settings.randomSeed = [];            % [] chooses/saves a new seed; integer repeats a schedule
++settings.maxWaterDeliveries = 100;   % Inf disables reward cap; session time limit still applies
++settings.interTrialSeconds = 1;      % Pause AFTER reward completion (or an unrewarded trial)
++settings.buzzerSeconds = 0.5;        % Tone at trial start
++settings.buzzerFrequencyHz = 4000;
++settings.outFileBase = "m4850_RI_30";
++settings.saveResults = true;         % Required: data is checkpointed before the board is acknowledged
++
++%% ===================== VIDEO SETTINGS =====================
++settings.videoFolder = "D:\Data\JJM\HeadFixedLeverPress";
++settings.mouseID = "m4850_RI_30";
++settings.recordVideo = true;        % false runs the task without the camera
++settings.showVideoPreview = true;   % Independent of recording
++settings.videoAdaptor = "winvideo";
++settings.videoDevice = 1;
++settings.videoFormat = "Y800_640x480";
++settings.cameraFrameRate = "120.0005";
++settings.savedVideoFrameRate = 113;
++
++%% ===================== RUN SESSION =====================
++% results adds ArmOffsetMs, ScheduleArmed, HarvestOffsetMs, CollectionLatencyMs
++% (arming -> reinforced press, NaN when unrewarded) and pre/post-arming press
++% counts. pressEvents holds every in-trial press with Phase PREARM or ARMED.
++[results,pressEvents,session] = runLeverTaskSession(settings);
++if height(results)>0
++    fprintf('Trials %d, rewards %d, never armed %d, median collection latency %.2f s, presses before arming %d of %d.\n', ...
++        height(results),sum(results.WaterDelivered),sum(~results.ScheduleArmed), ...
++        median(results.CollectionLatencyMs,'omitnan')/1000,sum(results.PreArmPresses),sum(results.PressCount));
++end
+diff --git a/runVariableIntervalLeverSession.m b/runVariableIntervalLeverSession.m
+new file mode 100644
+index 0000000..363bdd6
+--- /dev/null
++++ b/runVariableIntervalLeverSession.m
+@@ -0,0 +1,49 @@
++%% Variable-interval (VI) training after Manusky et al. 2026
++% "Goal-directed actions and habits in head-fixed mice", Front. Behav. Neurosci.
++% 20:1751553, doi:10.3389/fnbeh.2026.1751553. The schedule is the one in the
++% Otis-lab REACHER operant_VI firmware that the paper used:
++%   - Cycles of viIntervalSec run back to back for the whole session. There
++%     are no trials, no trial-onset cue and no pauses.
++%   - In each cycle the reward becomes available at a uniformly random time
++%     and stays available until the cycle ends.
++%   - The first selected-lever press after that starts the tone at once and
++%     opens the valve viRewardDelaySec later. One reward per cycle at most;
++%     an uncollected reward is lost at the end of its cycle.
++%   - All other presses, and all presses on the other lever, do nothing.
++% Paper sequence after FR1 acquisition: VI15 for 1 day, then VI30 for 2 days
++% (limited training) or 7 days (overtraining); one 60-min session per day.
++% Upload this branch's shared leverTaskControllerWindow.ino once.
++% Run USER SETTINGS, VIDEO SETTINGS, then RUN SESSION.
++clear; clc;
++
++%% ===================== USER SETTINGS =====================
++settings = leverTaskDefaults("VI");
++settings.portName = "COM4";
++settings.sessionMinutes = 60;        % Paper: 60 min
++settings.activeLevers = "LEVER2";    % The other lever is the inactive lever
++settings.viIntervalSec = 30;         % 15 = VI15 (day 1), 30 = VI30
++settings.viToneSeconds = 1;          % Paper: 1 s tone at the rewarded press; 0 = no tone
++settings.viToneFrequencyHz = 8000;   % Paper: 8 kHz
++settings.viRewardDelaySec = 1;       % Paper: reward follows the tone (valve opens at tone offset)
++settings.viTimeoutSec = 0;           % 0 = off, as in the 2025 REACHER VI sketch
++settings.randomSeed = [];            % [] draws and saves a new seed; an integer repeats a schedule
++settings.maxWaterDeliveries = Inf;   % Paper: no cap (at most one reward per interval)
++settings.outFileBase = "VI30_session";
++settings.saveResults = true;
++
++%% ===================== VIDEO SETTINGS =====================
++settings.videoFolder = "D:\Data\JJM\HeadFixedLeverPress";
++settings.mouseID = "test";
++settings.recordVideo = false;       % true enables disk video recording
++settings.showVideoPreview = false;  % Independent of recording
++settings.videoAdaptor = "winvideo";
++settings.videoDevice = 1;
++settings.videoFormat = "Y800_640x480";
++settings.cameraFrameRate = "120.0005";
++settings.savedVideoFrameRate = 113;
++
++%% ===================== RUN SESSION =====================
++% results: one row per cycle. pressEvents: every press of both levers with
++% its class (Phase). session.ViSchedule / session.ViRewards: availability
++% times and valve-opening times.
++[results,pressEvents,session] = runLeverTaskSession(settings);
+diff --git a/tests/MockBufferedController.m b/tests/MockBufferedController.m
+index 5ba93f7..bb1ad85 100644
+--- a/tests/MockBufferedController.m
++++ b/tests/MockBufferedController.m
+@@ -67,6 +67,9 @@ classdef MockBufferedController < handle
+                     obj.reply("ACK_TRIAL,"+join(fields(2:end),","));
+                 case "SET_WINDOW"
+                     obj.reply("ACK_WINDOW,"+join(fields(2:end),","));
++                case "SET_RI"
++                    assert(obj.TaskMode=="RI" && str2double(fields(2))<=obj.TrialMs);
++                    obj.reply("ACK_RI,"+join(fields(2:end),","));
+                 case "SET_PRESS_LOG"
+                     assert(fields(2)=="BATCH");
+                     obj.reply(sprintf('ACK_PRESS_LOG,BATCH,1024,%d',obj.PulseMs));
+@@ -80,11 +83,16 @@ classdef MockBufferedController < handle
+                 case "GET_META"
+                     obj.checkTrial(fields);
+                     start = (obj.Trial-1)*2000+1000;
+-                    obj.reply(sprintf('META,%d,%d,%d',obj.Trial,start,start+obj.TrialMs));
++                    % RI fixture: armed at 50 ms, harvested by lever 2 at 100 ms,
++                    % which ends the trial there instead of at the cap.
++                    if obj.TaskMode=="RI", finish = start+100; else, finish = start+obj.TrialMs; end
++                    obj.reply(sprintf('META,%d,%d,%d',obj.Trial,start,finish));
+                 case "GET_COUNTS"
+                     obj.checkTrial(fields); obj.reply(sprintf('COUNTS,%d,1,1,1',obj.Trial));
+                 case "GET_WINDOW"
+-                    obj.checkTrial(fields); obj.reply(sprintf('WINDOW,%d,0,%d',obj.Trial,obj.TrialMs));
++                    obj.checkTrial(fields);
++                    if obj.TaskMode=="RI", armMs = 50; else, armMs = 0; end
++                    obj.reply(sprintf('WINDOW,%d,%d,%d',obj.Trial,armMs,obj.TrialMs));
+                 case "GET_CONTEXT"
+                     obj.checkTrial(fields);
+                     obj.reply(sprintf('CONTEXT,%d,%s,%s,%d',obj.Trial,obj.TaskMode,obj.ActiveLevers,obj.PulseMs));
+diff --git a/tests/MockLiveController.m b/tests/MockLiveController.m
+index cb80b46..e952ea0 100644
+--- a/tests/MockLiveController.m
++++ b/tests/MockLiveController.m
+@@ -4,6 +4,8 @@ classdef MockLiveController < handle
+         Rx = uint8([])
+         Mode = "IMMEDIATE"
+         OmissionMs = 1000
++        SupportsVi = true
++        Started = false
+         Retained = false
+         RetainedAcknowledged = false
+         OutputRoot = ""
+@@ -29,6 +31,12 @@ classdef MockLiveController < handle
+             LEVER_LIVE_TEST_LOG.Commands(end+1,1) = line;
+             switch t(1)
+                 case "STOP"
++                    if obj.Mode=="VI" && obj.Started
++                        % Output of the actual sketch for STOP 100 ms after press 9.
++                        obj.reply("VI_REWARD_CANCELLED,9,5,9182");
++                        obj.reply("VI_END,5,9282,9,4,3,1");
++                    end
++                    obj.Started = false;
+                     obj.reply("ACK_STOP");
+                 case "GET_CAPABILITIES"
+                     obj.reply("CAPABILITIES,GUI1,325");
+@@ -52,14 +60,39 @@ classdef MockLiveController < handle
+                     obj.reply("ACK_BATCH,9");
+                 case "SET_TASK"
+                     assert(~obj.Retained || obj.RetainedAcknowledged,'Reconfiguration would overwrite unACKed data.');
++                    if t(2)=="VI" && ~obj.SupportsVi
++                        obj.reply("ERROR,INVALID_TASK"); return;
++                    end
+                     obj.Mode = t(2); obj.reply("ACK_TASK,"+obj.Mode);
+                 case "SET_ACTIVE", obj.reply("ACK_ACTIVE,"+t(2));
+                 case "SET_PRESS_LOG", obj.reply("ACK_PRESS_LOG,"+t(2));
+                 case "SET_OMISSION"
+                     obj.OmissionMs = str2double(t(2)); obj.reply("ACK_OMISSION,"+join(t(2:end),","));
++                case "SET_VI"
++                    obj.reply("ACK_VI,"+join(t(2:end),","));
+                 case "START"
+-                    obj.reply("ACK_START");
+-                    if obj.Mode=="IMMEDIATE"
++                    obj.reply("ACK_START"); obj.Started = true;
++                    if obj.Mode=="VI"
++                        % Recorded from the actual sketch on the host mock:
++                        % SET_VI,2000,500,8000,300,0,5 with LEVER2 selected.
++                        obj.reply("VI_CYCLE,1,1000,1844");
++                        obj.reply("VI_PRESS,1,2,EARLY,1,1922");
++                        obj.reply("VI_PRESS,2,1,UNSELECTED,1,2844");
++                        obj.reply("VI_PRESS,3,2,REWARD,1,2849");
++                        obj.reply("VI_PRESS,4,2,LATE,1,2879");
++                        obj.reply("VI_CYCLE,2,3000,1828");
++                        obj.reply("VI_REWARD,1,3,1,2849,3149");
++                        obj.reply("VI_CYCLE,3,5000,1696");
++                        obj.reply("VI_PRESS,5,2,REWARD,3,6900");
++                        obj.reply("VI_CYCLE,4,7000,834");
++                        obj.reply("VI_REWARD,2,5,3,6900,7200");
++                        obj.reply("VI_PRESS,6,2,EARLY,4,7833");
++                        obj.reply("VI_PRESS,7,2,REWARD,4,7834");
++                        obj.reply("VI_REWARD,3,7,4,7834,8134");
++                        obj.reply("VI_CYCLE,5,9000,180");
++                        obj.reply("VI_PRESS,8,1,UNSELECTED,5,9181");
++                        obj.reply("VI_PRESS,9,2,REWARD,5,9182");
++                    elseif obj.Mode=="IMMEDIATE"
+                         obj.reply("PRESS,1,2,1,1000");
+                         obj.reply("PRESS,2,1,0,1100");
+                         obj.reply("PRESS,3,2,1,1200");
+diff --git a/tests/test_buffered_decoder.m b/tests/test_buffered_decoder.m
+index 589a32b..4cca3e3 100644
+--- a/tests/test_buffered_decoder.m
++++ b/tests/test_buffered_decoder.m
+@@ -43,6 +43,40 @@ expectFailure(@() decodeBufferedLeverTrial(s));
+ % An event at the completed trial deadline is outside the interval.
+ s = snapshot("TRIAL",2000); s.Lever1Presses = 1;
+ expectFailure(@() decodeBufferedLeverTrial(s));
++% RI: L2@100 before arming (500 ms), L1@600 armed but unselected, L2@700 harvests
++% and ends the trial there, long before the 120 s cap.
++s = snapshot("RI",[201;1200;1401]); s.WindowStartMs = 500; s.WindowEndMs = 120000;
++s.ArduinoEndMs = 1700; s.Lever1Presses = 1; s.Lever2Presses = 2;
++s.ActivePresses = 1; s.WaterDelivered = 1;
++[r,e,info] = decodeBufferedLeverTrial(s,1000);
++assert(isequal(e.Phase,["PREARM";"ARMED";"ARMED"]) && isequal(e.Qualifying,[false;false;true]));
++assert(isequal(e.TrialElapsedMs,[100;600;700]) && isequal(e.SelectedLever,[true;false;true]));
++assert(r.ArmOffsetMs==500 && r.ScheduleArmed && r.HarvestOffsetMs==700 && r.CollectionLatencyMs==200);
++assert(r.PreArmLever1Presses==0 && r.PreArmLever2Presses==1 && r.PreArmPresses==1);
++assert(r.PostArmLever1Presses==1 && r.PostArmLever2Presses==1);
++assert(r.WaterDelivered==1 && r.Completed && r.WindowStartMs==500 && r.WindowEndMs==120000);
++assert(info.EventsComplete && info.TrialCountsMatch);
++% RI trial whose draw exceeded the cap: never armed, pressing to the end earns nothing.
++s = snapshot("RI",1999); s.WindowStartMs = 1000; s.WindowEndMs = 1000; s.Lever2Presses = 1;
++[r,e] = decodeBufferedLeverTrial(s);
++assert(isequal(e.Phase,"PREARM") && ~e.Qualifying && ~r.ScheduleArmed && r.WaterDelivered==0);
++assert(isnan(r.HarvestOffsetMs) && isnan(r.CollectionLatencyMs) && r.ArmOffsetMs==1000);
++% Armed at 400 ms but no selected press afterwards: completed at the cap, unrewarded.
++s = snapshot("RI",[201;1000]); % L2@100 (pre-arm), L1@500 (armed, unselected)
++s.WindowStartMs = 400; s.WindowEndMs = 1000; s.Lever1Presses = 1; s.Lever2Presses = 1;
++[r,e] = decodeBufferedLeverTrial(s);
++assert(isequal(e.Phase,["PREARM";"ARMED"]) && ~any(e.Qualifying) && r.ScheduleArmed && isnan(r.HarvestOffsetMs));
++% A rewarded RI trial must end at its harvesting press.
++s = snapshot("RI",[201;1200;1401]); s.WindowStartMs = 500; s.WindowEndMs = 120000;
++s.ArduinoEndMs = 1800; s.Lever1Presses = 1; s.Lever2Presses = 2; s.ActivePresses = 1; s.WaterDelivered = 1;
++expectFailure(@() decodeBufferedLeverTrial(s));
++% An armed selected-lever press without a reward contradicts the task rule.
++s = snapshot("RI",1401); s.WindowStartMs = 500; s.WindowEndMs = 1000; s.Lever2Presses = 1;
++expectFailure(@() decodeBufferedLeverTrial(s));
++% A harvest before arming is impossible.
++s = snapshot("RI",401); s.WindowStartMs = 500; s.WindowEndMs = 120000; s.ArduinoEndMs = 1200;
++s.Lever2Presses = 1; s.ActivePresses = 1; s.WaterDelivered = 1;
++expectFailure(@() decodeBufferedLeverTrial(s));
+ fprintf('Buffered press decoder checks passed.\n');
+ end
+ function s = snapshot(mode,words)
+diff --git a/tests/test_buffered_runner.m b/tests/test_buffered_runner.m
+index 638f14b..6f2e85e 100644
+--- a/tests/test_buffered_runner.m
++++ b/tests/test_buffered_runner.m
+@@ -7,9 +7,13 @@ function test_buffered_runner
+     checkRun("GET_COUNTS","");
+     checkRun("","AFTER_START");
+     checkRun("","BEFORE_START");
++    checkRun("","","RI");
++    checkRun("GET_COUNTS","","RI");
++    checkRun("","AFTER_START","RI");
+     fprintf('Actual buffered runner accumulation/checkpoint/error-cleanup checks passed.\n');
+ end
+-function checkRun(failureCommand,stopAt)
++function checkRun(failureCommand,stopAt,mode)
++    if nargin<3, mode = "TRIAL"; end
+     global LEVER_BATCH_TEST_CONTROLLER LEVER_BATCH_TEST_LOG
+     root = fileparts(fileparts(mfilename('fullpath')));
+     fixture = tempname; mkdir(fixture);
+@@ -32,14 +36,14 @@ function checkRun(failureCommand,stopAt)
+         'SerialDeleted',false,'CheckpointTrials',zeros(0,1),'CheckpointRows',zeros(0,1), ...
+         'CheckpointPressRows',zeros(0,1),'AcknowledgedTrials',zeros(0,1));
+     LEVER_BATCH_TEST_CONTROLLER = MockBufferedController(output,failureCommand);
+-    settings = struct('taskMode',"TRIAL",'portName',"MOCK_PORT",'baudRate',115200, ...
++    settings = struct('taskMode',mode,'portName',"MOCK_PORT",'baudRate',115200, ...
+         'sessionMinutes',1,'readyTimeout',2,'ackTimeout',1,'serialStallGraceSeconds',1, ...
+         'saveResults',true,'outFileBase',"test",'activeLevers',"LEVER2", ...
+         'trialSeconds',1,'interTrialSeconds',0,'buzzerSeconds',0,'buzzerFrequencyHz',4000, ...
+         'videoFolder',string(output),'mouseID',"mock",'recordVideo',false, ...
+         'showVideoPreview',false,'videoAdaptor',"unused",'videoDevice',1, ...
+         'videoFormat',"unused",'cameraFrameRate',"",'savedVideoFrameRate',113, ...
+-        'maxWaterDeliveries',2);
++        'maxWaterDeliveries',2,'riMeanIntervalSeconds',0.5,'randomSeed',5);
+     requestedStop = false;
+     settings.ShouldStopFcn = @shouldStop;
+     settings.StatusFcn = @recordStatus;
+@@ -73,7 +77,21 @@ function checkRun(failureCommand,stopAt)
+         assert(isequal(LEVER_BATCH_TEST_LOG.CheckpointPressRows,[2;4]));
+         assert(numel(saved.trialBatches)==2 && numel(saved.trialInfo)==2);
+         assert(saved.stopAcknowledged && saved.session.StopAcknowledged);
+-        fprintf('Two-trial actual-runner test passed.\n');
++        if mode=="RI"
++            commands = LEVER_BATCH_TEST_LOG.Commands;
++            assert(find(commands=="SET_TRIAL,1000,0,0,4000",1)<find(commands=="SET_RI,500,5",1));
++            assert(find(commands=="SET_RI,500,5",1)<find(commands=="SET_PRESS_LOG,BATCH",1));
++            assert(session.TaskMode=="RI" && session.Settings.sessionRandomSeed==5);
++            assert(isequal(results.ArmOffsetMs,[50;50]) && all(results.ScheduleArmed));
++            assert(isequal(results.HarvestOffsetMs,[100;100]) && isequal(results.CollectionLatencyMs,[50;50]));
++            assert(isequal(results.PreArmPresses,[1;1]) && isequal(results.WaterDelivered,[1;1]));
++            assert(isequal(results.ArduinoEndMs-results.ArduinoStartMs,[100;100]));
++            assert(isequal(events.Phase,["PREARM";"ARMED";"PREARM";"ARMED"]));
++            assert(isequal(events.Qualifying,[false;true;false;true]));
++            assert(saved.sessionRiMeanIntervalSeconds==0.5 && saved.sessionRandomSeed==5);
++            assert(abs(saved.sessionExpectedUnarmedFraction-exp(-2))<1e-12);
++        end
++        fprintf('Two-trial actual-runner test passed (%s).\n',mode);
+     else
+         assert(contains(session.Error,"INJECTED_READOUT_FAILURE"),'Injected error was not preserved.');
+         assert(isempty(LEVER_BATCH_TEST_LOG.AcknowledgedTrials), ...
+diff --git a/tests/test_live_runner.m b/tests/test_live_runner.m
+index c872917..af2f211 100644
+--- a/tests/test_live_runner.m
++++ b/tests/test_live_runner.m
+@@ -4,30 +4,25 @@ runCase("IMMEDIATE",false,false);
+ runCase("OMISSION",false,false);
+ runCase("IMMEDIATE",true,false);
+ runCase("IMMEDIATE",false,true);
+-fprintf('Live runner event, recovery, cancellation and persistence checks passed.\n');
++runCase("VI",false,false);
++runCase("VI",true,false);
++runCase("VI",false,true);
++runOldFirmwareCase();
++fprintf('Live runner event, VI schedule, recovery, cancellation and persistence checks passed.\n');
+ end
+-function runCase(mode,retained,cancel)
++function runOldFirmwareCase()
++% A sketch without the VI task must stop setup with an explicit instruction.
+ global LEVER_LIVE_TEST_CONTROLLER LEVER_LIVE_TEST_LOG
+-root = fileparts(fileparts(mfilename('fullpath')));
+-fixture = tempname; mkdir(fixture); output = fullfile(fixture,'output'); mkdir(output);
+-oldPath = path; restore = onCleanup(@() cleanupFixture(oldPath,fixture));
+-factory = fullfile(fixture,'serialport.m');
+-fid = fopen(factory,'w'); assert(fid>=0);
+-fprintf(fid,'%s\n','function object = serialport(port,varargin)', ...
+-    'global LEVER_LIVE_TEST_CONTROLLER', ...
+-    'assert(string(port)=="MOCK_PORT","Test factory refuses physical ports.");', ...
+-    'object = LEVER_LIVE_TEST_CONTROLLER;','end'); fclose(fid);
+-addpath(root); addpath(fullfile(root,'tests')); addpath(fixture,'-begin'); clear serialport
+-assert(strcmp(which('serialport'),factory),'Physical serial factory must not be used in this test.');
+-LEVER_LIVE_TEST_LOG = struct('Commands',strings(0,1),'Deleted',false,'RecoveryAcknowledged',false);
+-LEVER_LIVE_TEST_CONTROLLER = MockLiveController(output,retained);
+-c = struct('taskMode',mode,'activeLevers',"LEVER2",'saveResults',true,'portName',"MOCK_PORT", ...
+-    'baudRate',115200,'sessionMinutes',1,'readyTimeout',2,'ackTimeout',1, ...
+-    'outFileBase',"test",'mouseID',"mock",'videoFolder',string(output), ...
+-    'recordVideo',false,'showVideoPreview',false,'maxWaterDeliveries',2,'maxPresses',Inf, ...
+-    'videoDevice',1,'savedVideoFrameRate',113,'omissionIntervalSec',1, ...
+-    'resetDelaySec',0,'interTrialDelaySec',0,'buzzerSeconds',0,'buzzerFrequencyHz',4000);
+-if mode=="OMISSION", c.maxWaterDeliveries = 1; end
++[c,restore] = prepareFixture("VI",false); %#ok<ASGLU>
++LEVER_LIVE_TEST_CONTROLLER.SupportsVi = false;
++c.ShouldStopFcn = @() false; c.StatusFcn = @(message) assert(isstring(message));
++evalc('[results,events,session] = runLiveLeverSession(c);');
++assert(contains(session.Error,"Upload the updated leverTaskControllerWindow.ino"));
++assert(~any(LEVER_LIVE_TEST_LOG.Commands=="START") && height(results)==0 && height(events)==0);
++end
++function runCase(mode,retained,cancel)
++global LEVER_LIVE_TEST_LOG
++[c,restore] = prepareFixture(mode,retained); %#ok<ASGLU>
+ c.ShouldStopFcn = @() cancel; c.StatusFcn = @(message) assert(isstring(message));
+ lastwarn('');
+ transcript = evalc('[results,events,session] = runLiveLeverSession(c);');
+@@ -41,6 +36,36 @@ if cancel
+     assert(session.StopReason=="User requested stop");
+     assert(~any(LEVER_LIVE_TEST_LOG.Commands=="START"));
+     assert(height(results)==0 && height(events)==0);
++elseif mode=="VI"
++    commands = LEVER_LIVE_TEST_LOG.Commands;
++    assert(any(commands=="SET_VI,2000,500,8000,300,0,5") && any(commands=="SET_PRESS_LOG,OFF"));
++    assert(find(commands=="SET_VI,2000,500,8000,300,0,5",1)<find(commands=="START",1));
++    assert(session.StopReason=="Water delivery cap" && session.Settings.sessionRandomSeed==5);
++    % One row per cycle; cycle 2 had no presses, cycle 5 was cut short by STOP
++    % and its earned reward was cancelled before the valve opened.
++    assert(isequal(results.Trial,(1:5)') && isequal(results.Outcome,["EARNED";"MISSED";"EARNED";"EARNED";"EARNED"]));
++    assert(isequal(results.WaterDelivered,[1;0;1;1;0]) && isequal(results.Completed,[true;true;true;true;false]));
++    assert(isequal(results.PressCount,[4;0;1;2;2]) && isequal(results.ActivePresses,[3;0;1;2;1]));
++    assert(isequal(results.ArduinoStartMs,[1000;3000;5000;7000;9000]));
++    assert(isequal(results.ArduinoEndMs,[3000;5000;7000;9000;9282]));
++    assert(height(events)==9 && isequal(events.PressNumber,(1:9)'));
++    assert(isequal(events.Phase,["EARLY";"UNSELECTED";"REWARD";"LATE";"REWARD";"EARLY";"REWARD";"UNSELECTED";"REWARD"]));
++    assert(isequal(events.LeverID,[2;1;2;2;2;2;2;1;2]) && isequal(events.SelectedLever,events.LeverID==2));
++    assert(isequal(events.Qualifying,events.Phase=="REWARD") && all(events.InTrial));
++    assert(isequal(events.Trial,[1;1;1;1;3;4;4;5;5]));
++    assert(isequal(events.ArduinoMs,[1922;2844;2849;2879;6900;7833;7834;9181;9182]));
++    assert(isequal(events.TrialElapsedMs,[922;1844;1849;1879;1900;833;834;181;182]));
++    assert(abs(events.SessionTimeSeconds(1)-0.922)<1e-9);
++    schedule = session.ViSchedule; rewards = session.ViRewards;
++    assert(isequal(schedule.Cycle,(1:5)') && isequal(schedule.AvailableOffsetMs,[1844;1828;1696;834;180]));
++    assert(isequal(schedule.AvailableArduinoMs,[2844;4828;6696;7834;9180]));
++    assert(isequal(rewards.PressNumber,[3;5;7;9]) && isequal(rewards.Delivered,[true;true;true;false]));
++    assert(isequal(rewards.ValveOpenArduinoMs(1:3),[3149;7200;8134]) && isnan(rewards.ValveOpenArduinoMs(4)));
++    assert(isequal(rewards.PressToValveMs(1:3),[300;300;300]) && isequal(rewards.Cycle,[1;3;4;5]));
++    assert(isequal(saved.viRewards.PressNumber,rewards.PressNumber) && height(saved.viSchedule)==5);
++    assert(saved.viInfo.SummaryReceived && saved.viInfo.ValveOpensReceived==3);
++    assert(isfile(fullfile(session.OutputFolder,"test_vi_cycles.csv")));
++    assert(isfile(fullfile(session.OutputFolder,"test_vi_rewards.csv")));
+ elseif mode=="IMMEDIATE"
+     assert(height(results)==3 && height(events)==3 && sum(results.WaterDelivered)==2);
+     assert(isequal(events.ArduinoMs,[1000;1100;1200]));
+@@ -61,6 +86,32 @@ if retained
+     assert(find(commands=="ACK_BATCH,9",1)<find(commands=="SET_TASK,"+mode,1));
+ end
+ end
++function [c,restore] = prepareFixture(mode,retained)
++global LEVER_LIVE_TEST_CONTROLLER LEVER_LIVE_TEST_LOG
++root = fileparts(fileparts(mfilename('fullpath')));
++fixture = tempname; mkdir(fixture); output = fullfile(fixture,'output'); mkdir(output);
++oldPath = path; restore = onCleanup(@() cleanupFixture(oldPath,fixture));
++factory = fullfile(fixture,'serialport.m');
++fid = fopen(factory,'w'); assert(fid>=0);
++fprintf(fid,'%s\n','function object = serialport(port,varargin)', ...
++    'global LEVER_LIVE_TEST_CONTROLLER', ...
++    'assert(string(port)=="MOCK_PORT","Test factory refuses physical ports.");', ...
++    'object = LEVER_LIVE_TEST_CONTROLLER;','end'); fclose(fid);
++addpath(root); addpath(fullfile(root,'tests')); addpath(fixture,'-begin'); clear serialport
++assert(strcmp(which('serialport'),factory),'Physical serial factory must not be used in this test.');
++LEVER_LIVE_TEST_LOG = struct('Commands',strings(0,1),'Deleted',false,'RecoveryAcknowledged',false);
++LEVER_LIVE_TEST_CONTROLLER = MockLiveController(output,retained);
++c = struct('taskMode',mode,'activeLevers',"LEVER2",'saveResults',true,'portName',"MOCK_PORT", ...
++    'baudRate',115200,'sessionMinutes',1,'readyTimeout',2,'ackTimeout',1, ...
++    'outFileBase',"test",'mouseID',"mock",'videoFolder',string(output), ...
++    'recordVideo',false,'showVideoPreview',false,'maxWaterDeliveries',2,'maxPresses',Inf, ...
++    'videoDevice',1,'savedVideoFrameRate',113,'omissionIntervalSec',1, ...
++    'resetDelaySec',0,'interTrialDelaySec',0,'buzzerSeconds',0,'buzzerFrequencyHz',4000, ...
++    'viIntervalSec',2,'viToneSeconds',0.5,'viToneFrequencyHz',8000,'viRewardDelaySec',0.3, ...
++    'viTimeoutSec',0,'randomSeed',5);
++if mode=="OMISSION", c.maxWaterDeliveries = 1; end
++if mode=="VI", c.maxWaterDeliveries = 3; end
++end
+ function cleanupFixture(oldPath,fixture)
+ global LEVER_LIVE_TEST_CONTROLLER LEVER_LIVE_TEST_LOG
+ try

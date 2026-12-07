@@ -1,6 +1,25 @@
 # MATLAB autosave files
 *.asv
 
+# Recorded session video
+*.avi
+*.mp4
+*.mov
+*.m4v
+*.mkv
+*.wmv
+
+# Generated session data, spreadsheets, and logs
+*.mat
+*.csv
+*.tsv
+*.xls
+*.xlsx
+*.log
+*.fig
+*_summary.txt
+*_[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9].txt
+
 # Jupyter checkpoints
 .ipynb_checkpoints/
 

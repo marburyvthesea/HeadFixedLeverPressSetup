@@ -6,7 +6,9 @@ lever controller. Run `leverTaskGUI` after uploading this branch's unified
 
 The initial screen shows both lever states and NO/NC contacts, optional state
 printing, a solenoid priming toggle, and a live-video toggle. Select immediate
-reward, full-trial response, random active window, or omission to show its inputs.
+reward, full-trial response, random active window, omission, variable
+interval (Manusky et al. 2026) or random interval with a trial-start buzzer
+(see GUI.md for both) to show its inputs.
 The GUI and click-through scripts use the same session functions and one sketch.
 
 See [GUI.md](GUI.md) for installation in a separate worktree, calibration,

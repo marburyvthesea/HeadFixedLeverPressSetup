@@ -1,5 +1,10 @@
 function [results,pressEvents,session] = runLiveLeverSession(settings)
-% IMMEDIATE/OMISSION sessions for the unified buffered/GUI controller.
+% IMMEDIATE/OMISSION/VI sessions for the unified buffered/GUI controller.
+% VI is the free-running variable-interval schedule of Manusky et al. 2026
+% (REACHER operant_VI): results has one row per cycle, pressEvents one row per
+% press of either lever (Phase REWARD/EARLY/LATE/TIMEOUT/UNSELECTED), and the
+% MAT file also holds viSchedule (cycle onsets, availability offsets) and
+% viRewards (rewarded press and valve-opening times).
 % Detection times come from Arduino millis(), never from MATLAB receipt time.
 % Host count caps request STOP after parsing. Already queued records and an
 % already-started reward pulse are drained; these caps are not exact hardware
@@ -8,6 +13,13 @@ function [results,pressEvents,session] = runLiveLeverSession(settings)
 s = []; rx = ''; serialLog = -1; sessionClock = []; checkpointClock = [];
 stopAcknowledged = false; originMs = NaN; bytesReceived = 0; linesReceived = 0;
 currentTrial = 0; currentStartMs = NaN; currentReward = false; lastPressNumber = 0;
+viIntervalMs = NaN; viRewardDelayMs = NaN; viOffsetMs = NaN; viCyclePresses = 0;
+viCycleActive = 0; viValveOpens = 0; viEnded = false;
+viSchedule = emptyViSchedule(); viRewards = emptyViRewards();
+if settings.taskMode=="VI"
+    viIntervalMs = round(1000*settings.viIntervalSec);
+    viRewardDelayMs = round(1000*settings.viRewardDelaySec);
+end
 resources = containers.Map('KeyType','char','ValueType','any');
 resources('Serial') = []; resources('Video') = []; resources('Writer') = [];
 resources('SerialLog') = -1; resources('StopAcknowledged') = false;
@@ -49,7 +61,15 @@ try
         'Upload the GUI-compatible unified leverTaskControllerWindow.ino.');
     pulse = unsignedValues(capabilities(3)); assert(pulse>0,'Invalid device valve duration.');
     session.DeviceSolenoidMs = pulse;
-    request("SET_TASK,"+settings.taskMode,"ACK_TASK",["ACK_TASK",settings.taskMode]);
+    try
+        request("SET_TASK,"+settings.taskMode,"ACK_TASK",["ACK_TASK",settings.taskMode]);
+    catch taskError
+        if settings.taskMode=="VI" && contains(string(taskError.message),"INVALID_TASK")
+            error('LeverLive:Firmware', ...
+                'This controller has no VI task. Upload the updated leverTaskControllerWindow.ino.');
+        end
+        rethrow(taskError);
+    end
     request("SET_ACTIVE,"+settings.activeLevers,"ACK_ACTIVE",["ACK_ACTIVE",settings.activeLevers]);
     if settings.taskMode=="OMISSION"
         values = sprintf('%d,%d,%d,%d,%d',round(1000*settings.omissionIntervalSec), ...
@@ -57,6 +77,12 @@ try
             round(1000*settings.buzzerSeconds),settings.buzzerFrequencyHz);
         request("SET_OMISSION,"+values,"ACK_OMISSION",split("ACK_OMISSION,"+values,","));
         request("SET_PRESS_LOG,EVENTS","ACK_PRESS_LOG",["ACK_PRESS_LOG","EVENTS"]);
+    elseif settings.taskMode=="VI"
+        values = sprintf('%d,%d,%d,%d,%d,%d',viIntervalMs,round(1000*settings.viToneSeconds), ...
+            settings.viToneFrequencyHz,viRewardDelayMs,round(1000*settings.viTimeoutSec), ...
+            settings.sessionRandomSeed);
+        request("SET_VI,"+values,"ACK_VI",split("ACK_VI,"+values,","));
+        request("SET_PRESS_LOG,OFF","ACK_PRESS_LOG",["ACK_PRESS_LOG","OFF"]);
     else
         request("SET_PRESS_LOG,OFF","ACK_PRESS_LOG",["ACK_PRESS_LOG","OFF"]);
     end
@@ -80,6 +106,11 @@ try
     stopAcknowledged = false;
     request("START","ACK_START","ACK_START");
     emit(settings.taskMode+" session started.");
+    if settings.taskMode=="VI"
+        emit(sprintf('VI%g: tone %g s at %d Hz, reward %g s after the press, timeout %g s, seed %d.', ...
+            settings.viIntervalSec,settings.viToneSeconds,settings.viToneFrequencyHz, ...
+            settings.viRewardDelaySec,settings.viTimeoutSec,settings.sessionRandomSeed));
+    end
     checkpoint();
     while true
         drawnow limitrate;
@@ -114,10 +145,22 @@ releaseLiveResources(resources,settings.recordVideo); s = []; serialLog = -1;
 clear cleanup;
 session.End = datetime('now'); session.StopAcknowledged = stopAcknowledged;
 session.SerialBytes = bytesReceived; session.SerialLines = linesReceived;
+if settings.taskMode=="VI"
+    if currentTrial>0 && ~viEnded
+        % The controller always sends VI_END when it stops a running VI session.
+        finishViCycle(NaN,false);
+        session.Error = strtrim(session.Error+" VI_END summary was not received; counts are unverified.");
+    end
+    session.ViSchedule = viSchedule; session.ViRewards = viRewards;
+end
 try
     checkpoint();
     if width(results)>0, writetable(results,fullfile(folder,settings.outFileBase+"_trials.csv")); end
     if width(pressEvents)>0, writetable(pressEvents,fullfile(folder,settings.outFileBase+"_presses.csv")); end
+    if settings.taskMode=="VI"
+        writetable(viSchedule,fullfile(folder,settings.outFileBase+"_vi_cycles.csv"));
+        writetable(viRewards,fullfile(folder,settings.outFileBase+"_vi_rewards.csv"));
+    end
 catch exportError
     session.Error = session.Error+" Export: "+string(exportError.message);
     warning('LeverLive:Export','Export failed: %s',exportError.message);
@@ -142,10 +185,14 @@ if session.Error~="", emit("Session error: "+session.Error); end
         reason = "";
         if wantsStop(), reason = "User requested stop";
         elseif toc(sessionClock)>=settings.sessionMinutes*60, reason = "Session time limit";
-        elseif sum(results.WaterDelivered)>=settings.maxWaterDeliveries, reason = "Water delivery cap";
+        elseif waterCount()>=settings.maxWaterDeliveries, reason = "Water delivery cap";
         elseif settings.taskMode=="IMMEDIATE" && sum(results.ActivePresses)>=settings.maxPresses
             reason = "Active press cap";
         end
+    end
+    function count = waterCount()
+        % VI rewards are counted when the valve opens, not when a cycle closes.
+        if settings.taskMode=="VI", count = viValveOpens; else, count = sum(results.WaterDelivered); end
     end
     function tokens = request(command,prefix,exact)
         if nargin<3, exact = strings(0,1); end
@@ -261,11 +308,96 @@ if session.Error~="", emit("Session error: "+session.Error); end
             appendResult(id,currentStartMs,endMs,count,activeCount,double(currentReward),outcome~="ABORT",outcome);
             emit(sprintf('Omission interval %d: %s, presses=%d.',id,outcome,count));
             currentTrial = 0; currentStartMs = NaN; currentReward = false;
+        elseif kind=="VI_CYCLE"
+            assert(settings.taskMode=="VI" && numel(tokens)==4,'Unexpected VI cycle record.');
+            v = unsignedValues(tokens(2:end));
+            assert(~viEnded && v(1)==currentTrial+1 && v(3)<viIntervalMs,'Invalid or missing VI cycle record.');
+            if currentTrial>0
+                assert(mod(v(2)-currentStartMs,2^32)>=viIntervalMs,'A VI cycle ended early.');
+                finishViCycle(v(2),true);
+            end
+            currentTrial = v(1); currentStartMs = v(2); viOffsetMs = v(3);
+            currentReward = false; viCyclePresses = 0; viCycleActive = 0;
+            if isnan(originMs), originMs = currentStartMs; end
+            row = table(v(1),v(2),v(3),mod(v(2)+v(3),2^32),mod(v(2)-originMs,2^32)/1000,datetime('now'), ...
+                'VariableNames',viSchedule.Properties.VariableNames);
+            viSchedule = [viSchedule;row];
+        elseif kind=="VI_PRESS"
+            assert(settings.taskMode=="VI" && numel(tokens)==6,'Unexpected VI press record.');
+            v = unsignedValues(tokens([2 3 5 6])); phase = tokens(4);
+            assert(~viEnded && currentTrial>0 && v(1)==lastPressNumber+1 && ismember(v(2),[1 2]) && ...
+                v(3)==currentTrial && ismember(phase,["REWARD","EARLY","LATE","TIMEOUT","UNSELECTED"]), ...
+                'Invalid or missing VI press record.');
+            lastPressNumber = v(1); selected = selectedLever(v(2));
+            elapsed = mod(v(4)-currentStartMs,2^32);
+            assert(elapsed<viIntervalMs,'A VI press lies outside its cycle.');
+            assert((phase=="UNSELECTED")==~selected,'VI press class contradicts the lever selection.');
+            if phase=="REWARD"
+                assert(~currentReward && elapsed>=viOffsetMs,'VI reward contradicts the schedule.');
+                currentReward = true;
+            elseif phase=="EARLY"
+                assert(~currentReward && elapsed<viOffsetMs,'VI early press contradicts the schedule.');
+            elseif phase=="LATE"
+                assert(currentReward,'VI late press precedes the reward of its cycle.');
+            end
+            viCyclePresses = viCyclePresses+1; viCycleActive = viCycleActive+double(selected);
+            appendEvent(v(3),v(2),v(4),elapsed,true,selected,phase=="REWARD",phase,v(1));
+            if phase=="REWARD"
+                emit(sprintf('VI cycle %d: press %d on lever %d earned the reward.',v(3),v(1),v(2)));
+            end
+        elseif kind=="VI_REWARD"
+            assert(settings.taskMode=="VI" && numel(tokens)==6,'Unexpected VI reward record.');
+            v = unsignedValues(tokens(2:end));
+            match = pressEvents.PressNumber==v(2);
+            assert(v(1)==viValveOpens+1 && sum(match)==1 && ~ismember(v(2),viRewards.PressNumber), ...
+                'Invalid, missing or duplicate VI reward record.');
+            assert(pressEvents.Qualifying(match) && pressEvents.Trial(match)==v(3) && ...
+                pressEvents.ArduinoMs(match)==v(4),'VI reward does not match a rewarded press.');
+            delay = mod(v(5)-v(4),2^32);
+            assert(delay>=viRewardDelayMs,'VI valve opened before the configured reward delay.');
+            viValveOpens = v(1);
+            row = table(v(1),v(2),v(3),v(4),v(5),delay,true,datetime('now'), ...
+                'VariableNames',viRewards.Properties.VariableNames);
+            viRewards = [viRewards;row];
+        elseif kind=="VI_REWARD_CANCELLED"
+            assert(settings.taskMode=="VI" && numel(tokens)==4,'Unexpected VI cancellation record.');
+            v = unsignedValues(tokens(2:end));
+            match = pressEvents.PressNumber==v(1);
+            assert(sum(match)==1 && pressEvents.Qualifying(match) && pressEvents.Trial(match)==v(2) && ...
+                pressEvents.ArduinoMs(match)==v(3) && ~ismember(v(1),viRewards.PressNumber), ...
+                'VI cancellation does not match a pending reward.');
+            row = table(NaN,v(1),v(2),v(3),NaN,NaN,false,datetime('now'), ...
+                'VariableNames',viRewards.Properties.VariableNames);
+            viRewards = [viRewards;row];
+            emit(sprintf('VI: reward for press %d was cancelled by STOP before the valve opened.',v(1)));
+        elseif kind=="VI_END"
+            assert(settings.taskMode=="VI" && numel(tokens)==7,'Unexpected VI summary record.');
+            v = unsignedValues(tokens(2:end));
+            assert(~viEnded && currentTrial>0 && v(1)==currentTrial,'Invalid VI summary record.');
+            finishViCycle(v(2),false);
+            earned = sum(pressEvents.Qualifying); cancelled = sum(~viRewards.Delivered);
+            assert(v(3)==height(pressEvents) && v(4)==earned && v(5)==viValveOpens && ...
+                v(6)==cancelled && earned==viValveOpens+cancelled, ...
+                'VI controller summary differs from the received records.');
+            % A cycle's WaterDelivered means its earned reward reached the valve.
+            results.WaterDelivered(ismember(results.Trial,viRewards.Cycle(~viRewards.Delivered))) = 0;
+            viEnded = true;
+            emit(sprintf('VI session: %d cycles, %d presses, %d rewards delivered, %d cancelled.', ...
+                v(1),v(3),v(5),v(6)));
         elseif kind=="ACK_STOP"
             stopAcknowledged = true;
         else
             error('LeverLive:Record','Unexpected session record: %s',join(tokens,","));
         end
+    end
+    function finishViCycle(endMs,completed)
+        % EARNED: a press collected this cycle's reward. MISSED: it went uncollected.
+        if currentReward, outcome = "EARNED"; else, outcome = "MISSED"; end
+        appendResult(currentTrial,currentStartMs,endMs,viCyclePresses,viCycleActive, ...
+            double(currentReward),completed,outcome);
+        emit(sprintf('VI cycle %d: %s, presses=%d.',currentTrial,outcome,viCyclePresses));
+        currentTrial = 0; currentStartMs = NaN; currentReward = false;
+        viCyclePresses = 0; viCycleActive = 0;
     end
     function selected = selectedLever(id)
         assert(ismember(id,[1 2]),'Invalid lever ID.');
@@ -284,17 +416,31 @@ if session.Error~="", emit("Session error: "+session.Error); end
     end
     function checkpoint()
         session.SerialBytes = bytesReceived; session.SerialLines = linesReceived;
+        scope = "IMMEDIATE: session detections; OMISSION: both levers during intervals";
+        origin = "First interval onset or first immediate press";
+        qualifying = "IMMEDIATE: selected reward-eligible lever; OMISSION: always false";
+        if settings.taskMode=="VI"
+            scope = "VI: every debounced press of both levers from START to STOP";
+            origin = "Onset of VI cycle 1 (START)";
+            qualifying = "VI: the one press per cycle that earned the reward (Phase REWARD)";
+        end
         pressEventInfo = struct('ProtocolVersion',3,'Transport',"LIVE",'Enabled',true, ...
             'MessagesValid',session.Error=="",'TimestampResolutionMs',1,'DebounceMs',10, ...
             'SessionStartArduinoMs',originMs,'ClockOriginValid',isfinite(originMs), ...
-            'CaptureScope',"IMMEDIATE: session detections; OMISSION: both levers during intervals", ...
-            'SessionClockOrigin',"First interval onset or first immediate press", ...
+            'CaptureScope',scope,'SessionClockOrigin',origin, ...
             'HostTimeMeaning',"HostReceivedAt is receipt time, not event or video synchronization", ...
-            'QualifyingMeaning',"IMMEDIATE: selected reward-eligible lever; OMISSION: always false", ...
+            'QualifyingMeaning',qualifying, ...
             'DeviceSolenoidMs',session.DeviceSolenoidMs,'StopAcknowledged',stopAcknowledged);
         payload = struct('results',results,'pressEvents',pressEvents,'pressEventInfo',pressEventInfo, ...
             'session',session,'settings',settings,'sessionStart',session.Start, ...
             'actualSessionEnd',session.End,'stopAcknowledged',stopAcknowledged,'stopReason',session.StopReason);
+        if settings.taskMode=="VI"
+            payload.viSchedule = viSchedule; payload.viRewards = viRewards;
+            payload.viInfo = struct('Schedule',"Back-to-back cycles of viIntervalSec; availability onset uniform in [0, interval) ms; hold to cycle end; one reward per cycle", ...
+                'ResultsRows',"One per cycle; WaterDelivered = the cycle's earned reward reached the valve", ...
+                'Source',"Manusky et al. 2026, doi:10.3389/fnbeh.2026.1751553; Otis-Lab-MUSC REACHER operant_VI", ...
+                'ValveOpensReceived',viValveOpens,'SummaryReceived',viEnded);
+        end
         liveDurableSave(matFile,payload);
     end
     function recoverRetainedBatch()
@@ -345,7 +491,7 @@ for name = ["ShouldStopFcn","StatusFcn"]
     end
 end
 c.taskMode = string(c.taskMode); c.activeLevers = upper(strtrim(string(c.activeLevers)));
-assert(ismember(c.taskMode,["IMMEDIATE","OMISSION"]),'Live runner supports IMMEDIATE and OMISSION.');
+assert(ismember(c.taskMode,["IMMEDIATE","OMISSION","VI"]),'Live runner supports IMMEDIATE, OMISSION and VI.');
 assert(isscalar(c.activeLevers) && ismember(c.activeLevers,["BOTH","LEVER1","LEVER2"]),'Invalid active levers.');
 assert(c.saveResults,'Live sessions require saveResults=true.');
 assert(c.baudRate==115200,'Unified firmware uses 115200 baud.');
@@ -371,10 +517,36 @@ if c.taskMode=="OMISSION"
         c.(name) = round(1000*c.(name))/1000;
     end
 end
+if c.taskMode=="VI"
+    validateattributes(c.viIntervalSec,{'numeric'},{'scalar','finite','>=',1,'<=',3600});
+    validateattributes(c.viToneSeconds,{'numeric'},{'scalar','finite','>=',0,'<=',c.viIntervalSec});
+    validateattributes(c.viToneFrequencyHz,{'numeric'},{'scalar','integer','>=',31,'<=',20000});
+    validateattributes(c.viRewardDelaySec,{'numeric'},{'scalar','finite','>=',0,'<=',c.viIntervalSec});
+    validateattributes(c.viTimeoutSec,{'numeric'},{'scalar','finite','>=',0,'<=',3600});
+    for name = ["viIntervalSec","viToneSeconds","viRewardDelaySec","viTimeoutSec"]
+        c.(name) = round(1000*c.(name))/1000;
+    end
+    if ~isfield(c,'randomSeed'), c.randomSeed = []; end
+    if isempty(c.randomSeed)
+        old = rng; rng('shuffle'); c.sessionRandomSeed = randi(2147483646); rng(old);
+    else
+        validateattributes(c.randomSeed,{'numeric'},{'scalar','integer','>=',1,'<=',2147483646});
+        c.sessionRandomSeed = double(c.randomSeed);
+    end
+end
 if c.recordVideo || c.showVideoPreview
     validateattributes(c.videoDevice,{'numeric'},{'scalar','integer','positive'});
     validateattributes(c.savedVideoFrameRate,{'numeric'},{'scalar','finite','positive'});
 end
+end
+function t = emptyViSchedule()
+t = table(zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),NaT(0,1),'VariableNames', ...
+    {'Cycle','ArduinoStartMs','AvailableOffsetMs','AvailableArduinoMs','SessionTimeSeconds','HostReceivedAt'});
+end
+function t = emptyViRewards()
+t = table(zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),false(0,1),NaT(0,1), ...
+    'VariableNames',{'RewardNumber','PressNumber','Cycle','PressArduinoMs','ValveOpenArduinoMs', ...
+    'PressToValveMs','Delivered','HostReceivedAt'});
 end
 function t = emptyLiveResults()
 t = table(zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1),zeros(0,1), ...

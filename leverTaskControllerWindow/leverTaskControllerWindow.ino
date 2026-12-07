@@ -45,7 +45,7 @@
       disables these events. TRIAL/WINDOW BATCH records are unchanged.
 
   Configure while stopped:
-    SET_TASK,IMMEDIATE / TRIAL / WINDOW / OMISSION -> ACK_TASK,<task>
+    SET_TASK,IMMEDIATE / TRIAL / WINDOW / OMISSION / VI / RI -> ACK_TASK,<task>
     SET_ACTIVE,BOTH / LEVER1 / LEVER2 -> ACK_ACTIVE,<selection>
     SET_TRIAL,<windowMs>,<pauseMs>,<buzzerMs>,<frequencyHz>
       -> ACK_TRIAL,<same four values>
@@ -86,6 +86,62 @@
     counted, but only SET_ACTIVE-selected lever presses reset the interval.
   Water=1 means valve commanded on, NOT measured flow.
 
+  RI (random interval with a trial-onset buzzer; ported from leverTaskControllerRI):
+    SET_TASK,RI, then SET_TRIAL,<capMs>,<pauseMs>,<buzzerMs>,<frequencyHz>, then
+    SET_RI,<meanIntervalMs>,<seed> -> ACK_RI,<same two values>.
+      Bounds: 100 <= meanIntervalMs <= capMs, seed 1..2147483646. SET_TRIAL
+      clears the RI settings, so send SET_RI after it. Required before START.
+    Each trial opens with the buzzer and draws an arming latency from an
+    exponential distribution with mean meanIntervalMs, truncated at capMs (the
+    SET_TRIAL duration). Arming is SILENT: no tone, no pin change and no serial
+    output mark it. The first fresh selected-lever press at or after arming
+    opens the valve IMMEDIATELY and ends the trial. Earlier presses have no
+    consequence and do not reset the timer. Once armed, the reward stays
+    available until the cap; a trial that reaches the cap ends without reward.
+    The arming hazard is constant at 1/meanIntervalMs inside a trial. Truncation
+    at the cap is the only departure: keep capMs >= 4x the mean (8x is better).
+    The pause starts when the pulse finishes (or at the cap); CONTINUE enables
+    the next buzzer and a fresh draw.
+    Logging OFF (legacy records, as in leverTaskControllerRI):
+      RI_START,<number>,<startMs>,<armOffsetMs>
+      RI_END / RI_ABORT: the 10 TRIAL fields, followed by
+        <armOffsetMs>,<harvestOffsetMs>,<preArmL1>,<preArmL2>,<postArmL1>,<postArmL2>
+      armOffsetMs equals capMs when the draw exceeded the cap (never armed).
+      harvestOffsetMs is 0 unless water=1. activeCount is 1 for a harvest.
+    SET_PRESS_LOG,BATCH (used by the GUI): no USB output during the trial or the
+      reward pulse; both levers' in-trial press times are buffered as in
+      TRIAL/WINDOW. GET_WINDOW returns <armOffsetMs>,<capMs>; GET_CONTEXT
+      reports RI; GET_META's endMs is the harvesting press for a rewarded trial.
+
+  VI (variable interval; Manusky et al. 2026 / Otis-lab REACHER operant_VI):
+    SET_TASK,VI -> ACK_TASK,VI
+    SET_VI,<intervalMs>,<toneMs>,<toneHz>,<rewardDelayMs>,<timeoutMs>,<seed>
+      -> ACK_VI,<same six values>. Required before START.
+      Bounds: 1000 <= intervalMs <= 3600000; toneMs and rewardDelayMs <= intervalMs;
+      31 <= toneHz <= 20000; timeoutMs <= 3600000; seed 1..2147483646.
+    Schedule (free-running, no trials, no trial-onset cue, no CONTINUE):
+      Fixed cycles of intervalMs run back to back from START. In each cycle the
+      reward becomes available at a uniform random integer offset in
+      [0, intervalMs-1] and stays available until that cycle ends. The first
+      selected-lever press at or after the offset starts the tone at once and
+      opens the valve rewardDelayMs after the press. At most one reward per
+      cycle; an uncollected reward is lost when the cycle ends. A nonzero
+      timeoutMs makes selected-lever presses within timeoutMs of a rewarded
+      press ineffective (0 disables the timeout).
+    VI_CYCLE,<cycle>,<cycleStartMs>,<availableOffsetMs>
+    VI_PRESS,<pressNumber>,<leverId>,<class>,<cycle>,<pressDetectionMs>
+      class: REWARD (earned), EARLY (before the offset), LATE (reward already
+      taken this cycle), TIMEOUT, UNSELECTED (lever not in SET_ACTIVE).
+      Every debounced press of either lever during the session is reported.
+    VI_REWARD,<rewardNumber>,<pressNumber>,<cycle>,<pressMs>,<valveOpenMs>
+      Sent when the valve opens. Pulses never overlap; a pulse due while the
+      valve is busy opens after it closes plus the closed gap.
+    STOP: VI_REWARD_CANCELLED,<pressNumber>,<cycle>,<pressMs> for each earned
+      reward whose valve had not opened, then
+      VI_END,<cycle>,<stopMs>,<presses>,<earned>,<valveOpens>,<cancelled>,
+      then ACK_STOP after any open pulse finishes.
+    VI lines are sent live, as in IMMEDIATE/OMISSION; BATCH does not apply.
+
   In TRIAL/WINDOW modes, a completed trial earns ONE reward if activeCount > 0.
   Their pause starts after reward completion, or after an unrewarded trial;
   MATLAB sends CONTINUE to enable the next trial.
@@ -95,6 +151,7 @@
 #include <Arduino.h>
 #include <string.h>
 #include <stdint.h>
+#include <math.h>
 
 const byte buzzerPin = 5;
 const byte solenoidPin = 7;
@@ -103,7 +160,7 @@ const unsigned long solenoidMs = 325; // Rig setting supplied by the user.
 const unsigned long valveClosedGapMs = 50;
 const unsigned long primeWatchdogMs = 2000;
 
-enum TaskMode { IMMEDIATE, TRIAL, WINDOW, OMISSION };
+enum TaskMode { IMMEDIATE, TRIAL, WINDOW, OMISSION, VI, RI };
 enum TrialState {
   NO_TRIAL,
   TRIAL_RUNNING,
@@ -157,6 +214,32 @@ unsigned long omissionBuzzerMs = 500;
 unsigned long omissionBuzzerHz = 4000;
 bool omissionConfigured = false;
 
+// Random-interval task with a trial-onset buzzer (see header).
+unsigned long riMeanIntervalMs = 30000, riSeed = 1;
+unsigned long riArmOffsetMs = 0, riHarvestOffsetMs = 0;
+unsigned long preArmL1 = 0, preArmL2 = 0, postArmL1 = 0, postArmL2 = 0;
+bool riConfigured = false, riHarvested = false;
+
+// Trial-structured tasks that share CONTINUE and the BATCH press buffer.
+bool batchTask() {
+  return taskMode == TRIAL || taskMode == WINDOW || taskMode == RI;
+}
+
+// Variable-interval task (see header). Defaults follow Manusky et al. 2026:
+// VI30, 1 s 8 kHz tone at the rewarded press, reward at tone offset, no timeout.
+enum ViPressClass { VI_REWARDED, VI_EARLY, VI_LATE, VI_TIMEOUT, VI_UNSELECTED };
+struct ViReward { unsigned long pressNumber, cycle, pressMs; };
+const byte viRewardCapacity = 4;
+unsigned long viIntervalMs = 30000, viToneMs = 1000, viToneHz = 8000;
+unsigned long viRewardDelayMs = 1000, viTimeoutMs = 0, viSeed = 1;
+bool viConfigured = false;
+unsigned long viCycle = 0, viCycleStartedAt = 0, viAvailableOffsetMs = 0;
+bool viRewardTaken = false, viTimeoutActive = false;
+unsigned long viTimeoutStartedAt = 0;
+unsigned long viPressCount = 0, viRewardsEarned = 0, viValveOpens = 0;
+ViReward viPending[viRewardCapacity];
+byte viPendingHead = 0, viPendingCount = 0;
+
 const uint16_t batchCapacity = 1024;
 uint32_t batchPressWords[batchCapacity];
 uint16_t batchPressCount = 0;
@@ -176,7 +259,7 @@ struct BatchSnapshot {
 BatchSnapshot batchSnapshot = {};
 
 bool batchCritical() {
-  return batchLogging && (taskMode == TRIAL || taskMode == WINDOW) &&
+  return batchLogging && batchTask() &&
          (trialState == TRIAL_RUNNING || valveActive);
 }
 
@@ -191,7 +274,8 @@ void freezeBatch(bool completed, bool water, unsigned long nowMs) {
   batchSnapshot.lever1 = trialLever1;
   batchSnapshot.lever2 = trialLever2;
   batchSnapshot.active = trialActivePresses;
-  batchSnapshot.windowStart = taskMode == WINDOW ? windowStartOffsetMs : 0;
+  batchSnapshot.windowStart = taskMode == WINDOW ? windowStartOffsetMs :
+                              (taskMode == RI ? riArmOffsetMs : 0);
   batchSnapshot.windowEnd = taskMode == WINDOW ? windowEndOffsetMs : trialWindowMs;
   batchSnapshot.mode = taskMode;
   batchSnapshot.selected = activeLever;
@@ -259,6 +343,22 @@ unsigned long drawWindowValue(unsigned long low, unsigned long high) {
   return low + value % span;
 }
 
+// Same generator, mapped into (0,1) for the exponential transform.
+float drawUnitInterval() {
+  windowRngState ^= windowRngState << 13;
+  windowRngState ^= windowRngState >> 17;
+  windowRngState ^= windowRngState << 5;
+  return (float)windowRngState / 4294967296.0f;
+}
+
+// Exponential with the given mean, truncated at capMs. Returning capMs means
+// the trial ends before the schedule ever arms.
+unsigned long drawExponentialMs(unsigned long meanMs, unsigned long capMs) {
+  float x = -(float)meanMs * logf(drawUnitInterval());
+  if (!(x < (float)capMs)) return capMs;
+  return (unsigned long)x;
+}
+
 const byte queueCapacity = 32;
 PressEvent pressQueue[queueCapacity];
 byte queueHead = 0, queueTail = 0, queueCount = 0;
@@ -321,6 +421,8 @@ void serviceWater(unsigned long nowMs) {
 void printTrialResult(bool completed, bool water, unsigned long nowMs) {
   if (taskMode == WINDOW)
     Serial.print(completed ? F("WINDOW_END,") : F("WINDOW_ABORT,"));
+  else if (taskMode == RI)
+    Serial.print(completed ? F("RI_END,") : F("RI_ABORT,"));
   else
     Serial.print(completed ? F("TRIAL_END,") : F("TRIAL_ABORT,"));
   Serial.print(trialNumber);
@@ -341,6 +443,13 @@ void printTrialResult(bool completed, bool water, unsigned long nowMs) {
     Serial.print(','); Serial.print(windowL2);
     Serial.print(','); Serial.print(lateL1);
     Serial.print(','); Serial.print(lateL2);
+  } else if (taskMode == RI) {
+    Serial.print(','); Serial.print(riArmOffsetMs);
+    Serial.print(','); Serial.print(riHarvestOffsetMs);
+    Serial.print(','); Serial.print(preArmL1);
+    Serial.print(','); Serial.print(preArmL2);
+    Serial.print(','); Serial.print(postArmL1);
+    Serial.print(','); Serial.print(postArmL2);
   }
   Serial.println();
 }
@@ -354,8 +463,29 @@ void finishStopIfReady() {
 
 void requestStop() {
   closePriming();
+  bool viWasActive = sessionActive && taskMode == VI;
   sessionActive = false;
   noTone(buzzerPin);
+  if (viWasActive) {
+    // An earned reward whose valve has not opened is cancelled, not delivered
+    // after STOP. A pulse that already started finishes before ACK_STOP.
+    unsigned long stopMs = millis();
+    byte cancelled = viPendingCount;
+    while (viPendingCount > 0) {
+      ViReward &reward = viPending[viPendingHead];
+      Serial.print(F("VI_REWARD_CANCELLED,")); Serial.print(reward.pressNumber);
+      Serial.print(','); Serial.print(reward.cycle);
+      Serial.print(','); Serial.println(reward.pressMs);
+      viPendingHead = (viPendingHead + 1) % viRewardCapacity;
+      viPendingCount--;
+    }
+    Serial.print(F("VI_END,")); Serial.print(viCycle);
+    Serial.print(','); Serial.print(stopMs);
+    Serial.print(','); Serial.print(viPressCount);
+    Serial.print(','); Serial.print(viRewardsEarned);
+    Serial.print(','); Serial.print(viValveOpens);
+    Serial.print(','); Serial.println(cancelled);
+  }
   if (trialState == TRIAL_RUNNING) {
     if (taskMode == OMISSION) {
       Serial.print(F("INTERVAL_END,"));
@@ -375,16 +505,92 @@ void requestStop() {
   finishStopIfReady();
 }
 
+// REACHER operant_VI: windowStart = now + random(0, interval), windowEnd =
+// now + interval. random(0, n) is uniform on the integers 0..n-1.
+void beginViCycle(unsigned long nowMs) {
+  viCycle++;
+  viCycleStartedAt = nowMs;
+  viAvailableOffsetMs = drawWindowValue(0, viIntervalMs - 1UL);
+  viRewardTaken = false;
+  Serial.print(F("VI_CYCLE,")); Serial.print(viCycle);
+  Serial.print(','); Serial.print(viCycleStartedAt);
+  Serial.print(','); Serial.println(viAvailableOffsetMs);
+}
+
+void serviceVi(unsigned long nowMs) {
+  // Roll the cycle BEFORE presses at or past its end are classified.
+  if (nowMs - viCycleStartedAt >= viIntervalMs) beginViCycle(nowMs);
+  if (viTimeoutActive && nowMs - viTimeoutStartedAt > viTimeoutMs) viTimeoutActive = false;
+  if (viPendingCount == 0 || valveActive) return;
+  if (valveGapActive && nowMs - valveClosedAt < valveClosedGapMs) return;
+  ViReward &reward = viPending[viPendingHead];
+  if (nowMs - reward.pressMs < viRewardDelayMs) return;
+  startWater();
+  viValveOpens++;
+  Serial.print(F("VI_REWARD,")); Serial.print(viValveOpens);
+  Serial.print(','); Serial.print(reward.pressNumber);
+  Serial.print(','); Serial.print(reward.cycle);
+  Serial.print(','); Serial.print(reward.pressMs);
+  Serial.print(','); Serial.println(valveStartedAt);
+  viPendingHead = (viPendingHead + 1) % viRewardCapacity;
+  viPendingCount--;
+}
+
+void handleViPress(byte id, unsigned long nowMs) {
+  if (nowMs - viCycleStartedAt >= viIntervalMs) beginViCycle(nowMs);
+  ViPressClass pressClass;
+  if (!isActiveLever(id)) pressClass = VI_UNSELECTED;
+  else if (viTimeoutActive && nowMs - viTimeoutStartedAt <= viTimeoutMs) pressClass = VI_TIMEOUT;
+  else if (viRewardTaken) pressClass = VI_LATE;
+  else if (nowMs - viCycleStartedAt < viAvailableOffsetMs) pressClass = VI_EARLY;
+  else pressClass = VI_REWARDED;
+  if (pressClass == VI_REWARDED && viPendingCount >= viRewardCapacity) {
+    Serial.println(F("ERROR,VI_REWARD_QUEUE_FULL,SESSION_STOPPED"));
+    requestStop();
+    return;
+  }
+  viPressCount++;
+  if (pressClass == VI_REWARDED) {
+    // Tone first: cue onset is the event tied to the press.
+    if (viToneMs > 0) tone(buzzerPin, (unsigned int)viToneHz, viToneMs);
+    viRewardTaken = true;
+    viRewardsEarned++;
+    ViReward &reward = viPending[(viPendingHead + viPendingCount) % viRewardCapacity];
+    reward.pressNumber = viPressCount;
+    reward.cycle = viCycle;
+    reward.pressMs = nowMs;
+    viPendingCount++;
+    if (viTimeoutMs > 0) {
+      viTimeoutActive = true;
+      viTimeoutStartedAt = nowMs;
+    }
+  }
+  Serial.print(F("VI_PRESS,")); Serial.print(viPressCount);
+  Serial.print(','); Serial.print(id);
+  Serial.print(',');
+  Serial.print(pressClass == VI_REWARDED ? F("REWARD") :
+               pressClass == VI_EARLY ? F("EARLY") :
+               pressClass == VI_LATE ? F("LATE") :
+               pressClass == VI_TIMEOUT ? F("TIMEOUT") : F("UNSELECTED"));
+  Serial.print(','); Serial.print(viCycle);
+  Serial.print(','); Serial.println(nowMs);
+}
+
 void beginTrial(unsigned long nowMs) {
   trialNumber++;
   trialLever1 = trialLever2 = trialActivePresses = 0;
   earlyL1 = earlyL2 = windowL1 = windowL2 = lateL1 = lateL2 = 0;
+  preArmL1 = preArmL2 = postArmL1 = postArmL2 = 0;
   if (taskMode == WINDOW) {
     windowStartOffsetMs = drawWindowValue(windowStartMinMs, windowStartMaxMs);
     windowEndOffsetMs = windowStartOffsetMs +
         drawWindowValue(windowLengthMinMs, windowLengthMaxMs);
+  } else if (taskMode == RI) {
+    riArmOffsetMs = drawExponentialMs(riMeanIntervalMs, trialWindowMs);
+    riHarvestOffsetMs = 0;
+    riHarvested = false;
   }
-  if (batchLogging && (taskMode == TRIAL || taskMode == WINDOW)) {
+  if (batchLogging && batchTask()) {
     batchPressCount = 0; batchDropped = 0;
     batchSnapshot.valid = false; batchSnapshot.acknowledged = false;
     batchDeferredError = nullptr; // A pull requested in the preceding gap survives.
@@ -395,20 +601,27 @@ void beginTrial(unsigned long nowMs) {
   unsigned long cueMs = taskMode == OMISSION ? omissionBuzzerMs : buzzerMs;
   unsigned long cueHz = taskMode == OMISSION ? omissionBuzzerHz : buzzerHz;
   if (cueMs > 0) tone(buzzerPin, (unsigned int)cueHz, cueMs);
-  if (batchLogging && (taskMode == TRIAL || taskMode == WINDOW)) return;
+  if (batchLogging && batchTask()) return;
   if (taskMode == OMISSION) Serial.print(F("INTERVAL_START,"));
+  else if (taskMode == RI) Serial.print(F("RI_START,"));
   else Serial.print(taskMode == WINDOW ? F("WINDOW_START,") : F("TRIAL_START,"));
   Serial.print(trialNumber);
   Serial.print(','); Serial.print(trialStartedAt);
   if (taskMode == WINDOW) {
     Serial.print(','); Serial.print(windowStartOffsetMs);
     Serial.print(','); Serial.print(windowEndOffsetMs);
+  } else if (taskMode == RI) {
+    Serial.print(','); Serial.print(riArmOffsetMs);
   }
   Serial.println();
 }
 
 void serviceTrial(unsigned long nowMs) {
   if (!sessionActive || taskMode == IMMEDIATE) return;
+  if (taskMode == VI) {
+    serviceVi(nowMs);
+    return;
+  }
   if (taskMode == OMISSION) {
     if (trialState == TRIAL_RUNNING &&
         nowMs - trialStartedAt >= omissionIntervalMs) {
@@ -438,7 +651,8 @@ void serviceTrial(unsigned long nowMs) {
   }
   if (trialState == TRIAL_RUNNING && nowMs - trialStartedAt >= trialWindowMs) {
     noTone(buzzerPin);
-    bool water = trialActivePresses > 0;
+    // RI trials normally end at the harvesting press; reaching the cap never pays.
+    bool water = taskMode != RI && trialActivePresses > 0;
     if (water) startWater();
     trialState = WAIT_REWARD;
     if (batchLogging) freezeBatch(true, water, nowMs);
@@ -456,6 +670,31 @@ void serviceTrial(unsigned long nowMs) {
 
 void handlePress(byte id, unsigned long nowMs) {
   if (!sessionActive) return;
+  if (taskMode == VI) {
+    handleViPress(id, nowMs);
+    return;
+  }
+  if (taskMode == RI) {
+    if (trialState != TRIAL_RUNNING) return;
+    if (id == 1) trialLever1++; else trialLever2++;
+    unsigned long elapsed = nowMs - trialStartedAt;
+    bool scheduleArmed = elapsed >= riArmOffsetMs;
+    if (scheduleArmed) { if (id == 1) postArmL1++; else postArmL2++; }
+    else { if (id == 1) preArmL1++; else preArmL2++; }
+    captureBatchPress(id, nowMs);
+    if (trialState != TRIAL_RUNNING) return; // Press-buffer overflow aborted the trial.
+    if (scheduleArmed && isActiveLever(id) && !riHarvested) {
+      riHarvested = true;
+      riHarvestOffsetMs = elapsed;
+      trialActivePresses++;
+      noTone(buzzerPin);
+      startWater();                 // deliver AT the harvesting press
+      trialState = WAIT_REWARD;
+      if (batchLogging) freezeBatch(true, true, nowMs);
+      else printTrialResult(true, true, nowMs);
+    }
+    return;
+  }
   if (taskMode == TRIAL || taskMode == WINDOW || taskMode == OMISSION) {
     if (trialState != TRIAL_RUNNING) return;
     if (id == 1) trialLever1++; else trialLever2++;
@@ -599,6 +838,44 @@ bool parseOmissionSettings(const char *text, unsigned long values[5]) {
          values[4] >= 31 && values[4] <= 20000;
 }
 
+bool parseRiSettings(const char *text, unsigned long values[2]) {
+  const unsigned long maxValue = 2147483646UL;
+  for (byte i = 0; i < 2; i++) {
+    if (*text < '0' || *text > '9') return false;
+    unsigned long n = 0;
+    while (*text >= '0' && *text <= '9') {
+      unsigned long digit = *text++ - '0';
+      if (n > (maxValue - digit) / 10UL) return false;
+      n = n * 10UL + digit;
+    }
+    values[i] = n;
+    if (i < 1) { if (*text++ != ',') return false; }
+    else if (*text != '\0') return false;
+  }
+  return values[0] >= 100 && values[0] <= trialWindowMs && values[1] >= 1;
+}
+
+bool parseViSettings(const char *text, unsigned long values[6]) {
+  const unsigned long maxValue = 2147483646UL;
+  for (byte i = 0; i < 6; i++) {
+    if (*text < '0' || *text > '9') return false;
+    unsigned long n = 0;
+    while (*text >= '0' && *text <= '9') {
+      unsigned long digit = *text++ - '0';
+      if (n > (maxValue - digit) / 10UL) return false;
+      n = n * 10UL + digit;
+    }
+    values[i] = n;
+    if (i < 5) { if (*text++ != ',') return false; }
+    else if (*text != '\0') return false;
+  }
+  return values[0] >= 1000 && values[0] <= 3600000UL &&
+         values[1] <= values[0] &&
+         values[2] >= 31 && values[2] <= 20000 &&
+         values[3] <= values[0] && values[4] <= 3600000UL &&
+         values[5] >= 1;
+}
+
 bool parseBatchQuery(const char *text, uint32_t values[2], byte fields) {
   const uint32_t maxValue = UINT32_MAX;
   for (byte i = 0; i < fields; i++) {
@@ -698,7 +975,9 @@ void handleCommand() {
   if (strncmp(commandBuffer, "GET_CONTEXT,", 12) == 0) {
     if (!batchQuery(commandBuffer + 12, queryValues, 1)) return;
     Serial.print(F("CONTEXT,")); Serial.print(batchSnapshot.trial);
-    Serial.print(','); Serial.print(batchSnapshot.mode == WINDOW ? F("WINDOW") : F("TRIAL"));
+    Serial.print(',');
+    Serial.print(batchSnapshot.mode == WINDOW ? F("WINDOW") :
+                 (batchSnapshot.mode == RI ? F("RI") : F("TRIAL")));
     Serial.print(','); Serial.print(activeName(batchSnapshot.selected));
     Serial.print(','); Serial.println(solenoidMs);
     return;
@@ -736,7 +1015,7 @@ void handleCommand() {
   if (strncmp(commandBuffer, "SET_PRESS_LOG,", 14) == 0) {
     const char *value = commandBuffer + 14;
     if (strcmp(value, "BATCH") == 0) {
-      if (taskMode != TRIAL && taskMode != WINDOW) {
+      if (!batchTask()) {
         Serial.println(F("ERROR,BATCH_REQUIRES_TRIAL")); return;
       }
       batchLogging = true; omissionPressEvents = false;
@@ -758,6 +1037,8 @@ void handleCommand() {
     else if (strcmp(value, "TRIAL") == 0) taskMode = TRIAL;
     else if (strcmp(value, "WINDOW") == 0) taskMode = WINDOW;
     else if (strcmp(value, "OMISSION") == 0) taskMode = OMISSION;
+    else if (strcmp(value, "VI") == 0) taskMode = VI;
+    else if (strcmp(value, "RI") == 0) taskMode = RI;
     else { Serial.println(F("ERROR,INVALID_TASK")); return; }
     batchLogging = false; omissionPressEvents = false; // Optional logs require explicit opt-in.
     Serial.print(F("ACK_TASK,")); Serial.println(value);
@@ -775,6 +1056,7 @@ void handleCommand() {
     }
     trialWindowMs = values[0]; trialPauseMs = values[1];
     windowConfigured = false; // Revalidate window bounds after any duration change.
+    riConfigured = false;     // The RI mean is bounded by the trial cap.
     buzzerMs = values[2]; buzzerHz = values[3];
     Serial.print(F("ACK_TRIAL,"));
     for (byte i = 0; i < 4; i++) {
@@ -811,6 +1093,30 @@ void handleCommand() {
       Serial.print(values[i]);
       if (i < 4) Serial.print(','); else Serial.println();
     }
+  } else if (strncmp(commandBuffer, "SET_RI,", 7) == 0) {
+    unsigned long values[2];
+    if (!parseRiSettings(commandBuffer + 7, values)) {
+      Serial.println(F("ERROR,INVALID_RI_SETTINGS")); return;
+    }
+    riMeanIntervalMs = values[0];
+    riSeed = values[1];
+    riConfigured = true;
+    Serial.print(F("ACK_RI,"));
+    Serial.print(values[0]); Serial.print(',');
+    Serial.println(values[1]);
+  } else if (strncmp(commandBuffer, "SET_VI,", 7) == 0) {
+    unsigned long values[6];
+    if (!parseViSettings(commandBuffer + 7, values)) {
+      Serial.println(F("ERROR,INVALID_VI_SETTINGS")); return;
+    }
+    viIntervalMs = values[0]; viToneMs = values[1]; viToneHz = values[2];
+    viRewardDelayMs = values[3]; viTimeoutMs = values[4]; viSeed = values[5];
+    viConfigured = true;
+    Serial.print(F("ACK_VI,"));
+    for (byte i = 0; i < 6; i++) {
+      Serial.print(values[i]);
+      if (i < 5) Serial.print(','); else Serial.println();
+    }
   } else if (strcmp(commandBuffer, "START") == 0) {
     if (primeActive) { Serial.println(F("ERROR,PRIME_ACTIVE")); return; }
     if (batchSnapshot.valid && !batchSnapshot.acknowledged) {
@@ -823,10 +1129,20 @@ void handleCommand() {
     if (taskMode == OMISSION && !omissionConfigured) {
       Serial.println(F("ERROR,CONFIGURE_OMISSION_BEFORE_START")); return;
     }
+    if (taskMode == VI && !viConfigured) {
+      Serial.println(F("ERROR,CONFIGURE_VI_BEFORE_START")); return;
+    }
+    if (taskMode == RI && !riConfigured) {
+      Serial.println(F("ERROR,CONFIGURE_RI_BEFORE_START")); return;
+    }
     bool newSession = !sessionActive;
     if (newSession) {
       pressNumber = trialNumber = 0;
-      windowRngState = (uint32_t)windowSeed;
+      windowRngState = (uint32_t)(taskMode == VI ? viSeed :
+                                  (taskMode == RI ? riSeed : windowSeed));
+      viCycle = viPressCount = viRewardsEarned = viValveOpens = 0;
+      viPendingHead = viPendingCount = 0;
+      viRewardTaken = viTimeoutActive = false;
       queueHead = queueTail = queueCount = 0;
       lever1.armed = lever2.armed = false;
       trialState = NO_TRIAL;
@@ -834,12 +1150,13 @@ void handleCommand() {
       sessionActive = true;
     }
     Serial.println(F("ACK_START"));
-    if (newSession && taskMode != IMMEDIATE) beginTrial(millis());
+    if (newSession && taskMode == VI) beginViCycle(millis());
+    else if (newSession && taskMode != IMMEDIATE) beginTrial(millis());
   } else if (strcmp(commandBuffer, "CONTINUE") == 0) {
     if (batchLogging && (!batchSnapshot.valid || !batchSnapshot.acknowledged)) {
       Serial.println(F("ERROR,DATA_PENDING")); return;
     }
-    if (sessionActive && (taskMode == TRIAL || taskMode == WINDOW) &&
+    if (sessionActive && batchTask() &&
         (trialState == WAIT_REWARD || trialState == TRIAL_GAP)) {
       continueRequested = true;
       Serial.print(F("ACK_CONTINUE,")); Serial.println(trialNumber);

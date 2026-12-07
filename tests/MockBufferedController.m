@@ -67,6 +67,9 @@ classdef MockBufferedController < handle
                     obj.reply("ACK_TRIAL,"+join(fields(2:end),","));
                 case "SET_WINDOW"
                     obj.reply("ACK_WINDOW,"+join(fields(2:end),","));
+                case "SET_RI"
+                    assert(obj.TaskMode=="RI" && str2double(fields(2))<=obj.TrialMs);
+                    obj.reply("ACK_RI,"+join(fields(2:end),","));
                 case "SET_PRESS_LOG"
                     assert(fields(2)=="BATCH");
                     obj.reply(sprintf('ACK_PRESS_LOG,BATCH,1024,%d',obj.PulseMs));
@@ -80,11 +83,16 @@ classdef MockBufferedController < handle
                 case "GET_META"
                     obj.checkTrial(fields);
                     start = (obj.Trial-1)*2000+1000;
-                    obj.reply(sprintf('META,%d,%d,%d',obj.Trial,start,start+obj.TrialMs));
+                    % RI fixture: armed at 50 ms, harvested by lever 2 at 100 ms,
+                    % which ends the trial there instead of at the cap.
+                    if obj.TaskMode=="RI", finish = start+100; else, finish = start+obj.TrialMs; end
+                    obj.reply(sprintf('META,%d,%d,%d',obj.Trial,start,finish));
                 case "GET_COUNTS"
                     obj.checkTrial(fields); obj.reply(sprintf('COUNTS,%d,1,1,1',obj.Trial));
                 case "GET_WINDOW"
-                    obj.checkTrial(fields); obj.reply(sprintf('WINDOW,%d,0,%d',obj.Trial,obj.TrialMs));
+                    obj.checkTrial(fields);
+                    if obj.TaskMode=="RI", armMs = 50; else, armMs = 0; end
+                    obj.reply(sprintf('WINDOW,%d,%d,%d',obj.Trial,armMs,obj.TrialMs));
                 case "GET_CONTEXT"
                     obj.checkTrial(fields);
                     obj.reply(sprintf('CONTEXT,%d,%s,%s,%d',obj.Trial,obj.TaskMode,obj.ActiveLevers,obj.PulseMs));
