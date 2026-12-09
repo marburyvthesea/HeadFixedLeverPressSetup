@@ -1,0 +1,29 @@
+Complete MATLAB GUI bundle
+
+This bundle fixes the missing runLeverTaskSession.m error by including every
+runtime helper, rather than assuming the earlier incremental updates were
+installed over the original GUI distribution. It includes CSV lookup and
+VI60/VI80/Custom window presets.
+
+1. Close the old GUI and finish any running task.
+2. Extract this ZIP into a NEW folder.
+3. In MATLAB set Current Folder to the extracted folder containing leverTaskGUI.m.
+4. Run leverTaskGUI. Connect and select the task/settings as before.
+
+Keep all supplied .m files together. The GUI checks required helpers before
+connecting/starting and reports conflicting MATLAB path copies explicitly.
+Do not reuse an old open GUI figure after installing the new files.
+
+This is MATLAB-only. Keep the GUI-capable Arduino sketch you already uploaded;
+no .ino is included and no change to its current 275 ms pulse is needed.
+
+An example CSV is in examples/mouse_levers.csv. CSV lookup is optional and
+manual lever overrides remain available. See GUI.md for task and window details.
+
+The exact TUSB:BCD Unknown Condition log shown in the screenshot is recorded
+without treating it as a protocol reply. Other errors/resets and timeouts are
+still detected. A connection failure still requires troubleshooting normally.
+
+Packaging contents and checksums were verified. MATLAB/UI/camera execution
+remains unavailable here; included MATLAB regression tests are unexecuted.
+This ZIP is the current delivery; GitHub publishing has not been confirmed.

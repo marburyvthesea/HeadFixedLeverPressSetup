@@ -1,0 +1,31 @@
+Complete MATLAB GUI bundle with Globus script controls
+
+1. Close the old GUI and finish any running task.
+2. Extract this ZIP into a NEW folder.
+3. Set MATLAB Current Folder to the extracted folder containing leverTaskGUI.m.
+4. Run leverTaskGUI. Existing lever tasks, CSV lookup and VI60/VI80 presets work
+   through the same complete set of MATLAB helpers.
+
+Keep your current GUI-capable Arduino sketch and water calibration. This bundle
+contains no .ino and requires no Arduino upload.
+
+New: Globus transfers... below the video view opens launcher settings and logs.
+Choose either script or Both scripts, in order. No script runs just by opening
+that window. Optional automatic execution is off by default; it runs only after
+an actually-started session returns from saving/cleanup with a confirmed STOP.
+Closing the main GUI skips starting a new automatic launcher during shutdown.
+
+For your selected SSH method, configure the MAC's actual user@host and existing
+SSH key/agent. Northwestern NetID jma819 identifies your Globus access; it does
+not supply the Mac hostname. The Windows PC remains the transfer data source.
+The scripts stay on the Mac at the supplied paths and use its existing login.
+See GLOBUS_TRANSFERS.md for setup, logs, PATH and completion/cancellation details.
+
+Scripts exiting successfully may only mean a cloud transfer was submitted. The
+first script must wait for successful Globus completion before exiting if Both
+is to copy those newly-arriving files onward to Quest. That behavior could not
+be verified here because the actual .sh files are on your Mac.
+
+No real SSH or Globus transfer was run during implementation. Fake-script shell
+checks passed; MATLAB/Java/UI execution remains untested in this environment.
+The complete ZIP contents and per-file checksums have been verified.

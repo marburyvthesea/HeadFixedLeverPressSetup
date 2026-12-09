@@ -15,11 +15,11 @@ sessionMinutes  = 40;       % total session duration (minutes)
 readyTimeout    = 10;       % total seconds allowed for the STOP connection handshake
 ackTimeout      = 5;        % seconds to wait for ACKs
 saveResults     = true;
-outFileBase     = "m4850_VI_80";
+outFileBase     = "m4850_VI60";
 activeLevers    = "LEVER2"; % "BOTH", "LEVER1", or "LEVER2"
 trialSeconds    = 15;       % Total trial duration: e.g. 15 or 30 seconds % VI 80 
-windowStartRangeSeconds = [0 3];    % Random onset after trial/buzzer onset % VI 80 is [0 3], VI 60 is [0 6]
-activeWindowLengthRangeSeconds = [12 12]; % Random length; [3 3] means fixed 3 seconds % VI 80 is [12 12], VI 60 is [9 9]
+windowStartRangeSeconds = [0 6];    % Random onset after trial/buzzer onset % VI 80 is [0 3], VI 60 is [0 6]
+activeWindowLengthRangeSeconds = [9 9]; % Random length; [3 3] means fixed 3 seconds % VI 80 is [12 12], VI 60 is [9 9]
 randomSeed = [];                    % [] chooses/saves a new seed; integer repeats a schedule
 maxWaterDeliveries = 100;           % Inf disables reward cap; session time limit still applies
 interTrialSeconds = 1;      % Pause AFTER reward completion (or an unrewarded trial)
@@ -32,7 +32,7 @@ serialStallGraceSeconds = 10;
 
 %% ===================== VIDEO SETTINGS =====================
 videoFolder = 'D:\Data\JJM\HeadFixedLeverPress';         %folder for all mouse trial videos
-mouseID = 'm4850_VI_80';   %mouse ID
+mouseID = 'm4850_VI60';   %mouse ID
 recordVideo = true;
 showVideoPreview = true;
 videoAdaptor = "winvideo";

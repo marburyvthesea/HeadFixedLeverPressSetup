@@ -15,8 +15,8 @@ sessionMinutes  = 30;       % total session duration (minutes)
 readyTimeout    = 10;       % total seconds allowed for the STOP connection handshake
 ackTimeout      = 5;        % seconds to wait for ACKs
 saveResults     = true;
-outFileBase     = "m5650_FI_15";
-activeLevers    = "LEVER2"; % "BOTH", "LEVER1", or "LEVER2"
+outFileBase     = "m1825_FI_15";
+activeLevers    = "LEVER1"; % "BOTH", "LEVER1", or "LEVER2"
 trialSeconds    = 15;       % Response window: e.g. 15 or 30 seconds
 interTrialSeconds = 1;      % Pause AFTER reward completion (or an unrewarded trial)
 buzzerSeconds   = 0.5;      % Tone at trial start; use trialSeconds for a continuous cue
@@ -28,7 +28,7 @@ serialStallGraceSeconds = 10;
 
 %% ===================== VIDEO SETTINGS =====================
 videoFolder = 'D:\Data\JJM\HeadFixedLeverPress';         %folder for all mouse trial videos
-mouseID = 'm5650_FI_15';   %mouse ID
+mouseID = 'm1825_FI_15';   %mouse ID
 recordVideo = true;
 showVideoPreview = true;
 videoAdaptor = "winvideo";

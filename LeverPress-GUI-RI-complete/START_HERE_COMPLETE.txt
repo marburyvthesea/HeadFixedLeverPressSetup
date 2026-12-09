@@ -1,0 +1,39 @@
+Complete lever-task GUI update: random interval plus existing omission limits
+
+1. Finish the active session and close the old GUI and Arduino Serial Monitor.
+2. Extract this complete ZIP into a NEW folder. Keep all MATLAB helpers together.
+   Keep your working LeverPress-GUI-omission-limits-complete folder intact.
+3. Open leverTaskControllerWindow/leverTaskControllerWindow.ino from the new
+   folder in Arduino IDE. It retains the latest supplied 275 ms valve pulse.
+   Check your rig's calibration and upload this ONE unified sketch.
+4. Set MATLAB Current Folder to the new folder containing leverTaskGUI.m.
+5. Run leverTaskGUI, connect, then select Random interval: buzzer then arm.
+
+The same .ino supports IMMEDIATE, TRIAL, WINDOW, OMISSION, RI and VI. No upload
+is needed when changing tasks. Copy your COM port, camera/output settings and
+mouse IDs to the new standalone scripts if you use them without the GUI.
+
+RI defaults: exponential mean 30 s, maximum trial duration 120 s, trial-start
+buzzer 0.5 s. All are editable. Arming is silent. The first fresh active-lever
+press after arming opens water immediately and ends the trial. Early/inactive
+presses never reset timing. Availability persists until collection or the cap.
+A sampled wait beyond the cap never arms; the cap never forces arming.
+
+In-trial detections of BOTH levers are saved with Arduino timestamps and
+PREARM/ARMED phase. Results also retain arm/collection latency and reward data.
+Between-trial presses are not timestamped. See RI_COMPATIBILITY.md and GUI.md.
+
+The prior four tasks retain their controls and press logging. Omission remains
+15 s without a selected-lever press, 100 earned rewards, and an editable final
+40-minute cutoff. Inactive presses never reset omission. Manual LEVER1/LEVER2/
+BOTH selection, CSV lookup, VI60/VI80 active-window presets, video, hardware
+checks/priming and optional Globus launchers remain available.
+
+The separately selectable VI mode retains the remote's free-running uniform
+cycle schedule, with a tone at an earned press and configurable reward delay.
+It is different from RI and the VI60/VI80 active-window percentage presets.
+
+MATLAB/physical-rig tests are unavailable here. Follow the verification record
+and run a short session of each required mode before collecting data. This is
+the delivered bundle; do not assume git pull contains it unless publication
+has been explicitly confirmed.

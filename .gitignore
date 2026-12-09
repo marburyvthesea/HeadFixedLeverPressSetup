@@ -7,3 +7,30 @@
 # OS files
 .DS_Store
 Thumbs.db
+
+# BEGIN LEVER GENERATED DATA
+# GUI/runner session folders, anywhere in the checkout: mouse_YYYYMMDD_HHMMSS_mmm
+**/*_[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9][0-9][0-9][0-9]_[0-9][0-9][0-9]/
+
+# Numeric recordings and videos (including uppercase extensions)
+*.[mM][aA][tT]
+*.[aA][vV][iI]
+*.[mM][pP]4
+*.[mM][oO][vV]
+*.[mM][kK][vV]
+*.[mM][jJ][pP][gG]
+*.[mM][jJ][pP][eE][gG]
+*.[hH]5
+*.[hH][dD][fF]5
+
+# Generated tables/logs outside timestamped session folders
+*_trials.csv
+*_presses.csv
+*_vi_cycles.csv
+*_vi_rewards.csv
+*_results.csv
+*_results.xlsx
+serial.log
+
+# Other CSVs remain trackable: mouse-to-lever configuration and examples.
+# END LEVER GENERATED DATA

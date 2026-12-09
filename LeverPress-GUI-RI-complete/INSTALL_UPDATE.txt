@@ -1,0 +1,20 @@
+Install the complete RI-compatible GUI update
+
+Follow START_HERE_COMPLETE.txt. Extract into a NEW folder rather than mixing
+an incremental patch with old MATLAB helpers. Keep the current working GUI.
+Upload the new folder's leverTaskControllerWindow/leverTaskControllerWindow.ino
+once, then run leverTaskGUI from the folder containing all helpers.
+
+ONE unified .ino supports every task, including RI and all prior trial types.
+The included valve pulse is 275 ms. Preserve your rig's actual calibration.
+The remote RI code alone did not contain the latest omission reward/time
+limits; this complete update merges both sets of features.
+
+RI uses silent exponential arming after a trial-start buzzer. A fresh selected
+press after arming earns immediate water. Press timing is saved through BATCH.
+Omission still stops at 100 earned rewards or its editable final time limit,
+with active-lever-only resets. Other task controls and manual lever selection,
+CSV lookup, active-window presets, video and optional Globus remain included.
+
+MATLAB tests are included but unexecuted here. Check RI_COMPATIBILITY.md and
+GUI.md for details. Verify GitHub publication separately before using git pull.

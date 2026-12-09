@@ -85,7 +85,7 @@
 const byte buzzerPin = 5;
 const byte solenoidPin = 7;
 const unsigned long debounceMs = 10;
-const unsigned long solenoidMs = 325; // Rig setting supplied by the user.
+const unsigned long solenoidMs = 275; // Rig setting supplied by the user.
 const unsigned long valveClosedGapMs = 50;
 
 enum TaskMode { IMMEDIATE, TRIAL, WINDOW, OMISSION };

@@ -1,0 +1,35 @@
+Complete lever-task GUI update: omission reward and final time limits
+
+1. Finish any active session and close the old GUI and Arduino Serial Monitor.
+2. Extract this complete ZIP into a NEW folder, keeping all helpers together.
+3. Open leverTaskControllerWindow/leverTaskControllerWindow.ino from this folder
+   in Arduino IDE. The included pulse is 275 ms, matching the latest supplied
+   calibration; verify solenoidMs for your rig. Upload this single updated sketch.
+4. Set MATLAB Current Folder to the extracted folder containing leverTaskGUI.m.
+5. Run leverTaskGUI, connect, then select Omission: withhold to earn reward.
+
+One unified .ino runs ALL GUI and standalone tasks. No upload is needed between
+trial types. This update's upload adds omission reward/time limits on the board;
+older GUI firmware will not accept the new omission limit command.
+
+Omission defaults:
+  Required withhold time: 15 seconds
+  Pause after a press:    0 seconds (immediate clock restart)
+  Earned reward limit:    100 rewards
+  Final time limit:       40 minutes (editable)
+
+Stop at the reward limit or final elapsed time limit, whichever comes first.
+Each selected-lever press restarts withholding without earning a reward. Presses
+never reset the final time limit. Priming and reset attempts are not rewards.
+With no presses, 100 rewards require 100 successful 15-second intervals plus
+valve pulses and configured reward pauses, so total time exceeds 25 minutes.
+Both levers' in-interval press timestamps continue to be saved.
+
+The existing CSV lookup, VI60/VI80 presets, hardware checks, video options and
+optional Globus launcher remain included. Globus stays off by default and uses
+your configured SSH/local script settings; see GLOBUS_TRANSFERS.md.
+
+See GUI.md for protocol, settings, data and verification details. MATLAB/physical
+rig execution is unavailable in this environment; included MATLAB tests are not
+claimed as executed. GitHub publication must be confirmed separately before
+relying on git pull.

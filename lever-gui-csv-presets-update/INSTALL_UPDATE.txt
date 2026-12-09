@@ -1,0 +1,21 @@
+CSV mouse lookup and VI60/VI80 GUI update (MATLAB only)
+
+1. Close leverTaskGUI and finish any active session.
+2. Extract this archive into your existing LeverPress-gui folder, replacing
+   the included files and preserving the tests/examples subfolders.
+3. In MATLAB set Current Folder to LeverPress-gui and run leverTaskGUI.
+
+This is cumulative: it includes the earlier VI60/VI80 preset update and the
+optional CSV lookup. It contains no Arduino sketch, so your uploaded GUI-capable
+unified firmware and calibrated water pulse do not change. If installing the
+GUI for the first time, follow GUI.md and upload its matching GUI firmware first.
+
+CSV lookup: check Use CSV, Browse to your CSV, select a task and enter Mouse ID.
+Use columns MouseID,ActiveLever and values LEVER1,LEVER2,BOTH (example included).
+A match fills Active lever(s); missing IDs/errors preserve the visible choice.
+Manual overrides remain available. Lookup now rereads/reapplies the CSV.
+
+MATLAB/UI execution was unavailable here. The code has been independently
+reviewed, and hardware-free parser/GUI/runner regression tests are included.
+No MATLAB test is claimed as executed. The update is delivered as this ZIP;
+GitHub publishing must be confirmed separately before relying on git pull.

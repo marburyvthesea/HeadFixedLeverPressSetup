@@ -1,0 +1,18 @@
+Install the complete omission-limit GUI update
+
+Follow START_HERE_COMPLETE.txt in this folder. Extract into a new folder rather
+than mixing an incremental patch with older MATLAB helpers. Upload the included
+leverTaskControllerWindow/leverTaskControllerWindow.ino once, then run
+leverTaskGUI from the folder containing all MATLAB helpers.
+
+The single unified sketch supports every GUI and standalone task. Task changes
+need no firmware upload. The included valve pulse is 275 ms; preserve your rig's
+actual calibration. New omission limits require this updated sketch.
+
+Omission stops at 100 earned rewards or the editable final time limit (40 minutes
+by default). Selected presses restart the 15-second withholding interval, not
+the final time cutoff. Both limits and withholding inputs can be changed.
+
+CSV lookup, VI60/VI80 presets, press timing, video and optional Globus launchers
+are included. MATLAB tests remain unexecuted here. This ZIP is the delivered
+update; verify GitHub publication separately before relying on git pull.

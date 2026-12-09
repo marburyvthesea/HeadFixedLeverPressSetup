@@ -1,0 +1,137 @@
+function test_buffered_runner
+% Run actual session helper against a temporary serialport factory; no hardware.
+% MATLAB only: addpath('tests'); test_buffered_runner
+% The factory is materialized in a temporary directory, never placed on the
+% repository MATLAB path, so adding tests to the path cannot shadow serialport.
+    checkRun("","");
+    checkRun("GET_COUNTS","");
+    checkRun("","AFTER_START");
+    checkRun("","BEFORE_START");
+    checkRun("","",leverWindowPreset("VI60",15));
+    checkRun("","",leverWindowPreset("VI80",15));
+    checkRun("","",leverWindowPreset("VI60",1.001));
+    stale = leverWindowPreset("VI60",15); stale.windowPreset = "VI80";
+    checkRun("","",stale);
+    fprintf('Actual buffered runner accumulation/checkpoint/error-cleanup checks passed.\n');
+end
+function checkRun(failureCommand,stopAt,windowCase)
+    if nargin<3, windowCase = []; end
+    global LEVER_BATCH_TEST_CONTROLLER LEVER_BATCH_TEST_LOG
+    root = fileparts(fileparts(mfilename('fullpath')));
+    fixture = tempname; mkdir(fixture);
+    output = fullfile(fixture,'output'); mkdir(output);
+    oldPath = path;
+    restore = onCleanup(@() releaseFixture(oldPath,fixture));
+    factory = fullfile(fixture,'serialport.m');
+    fid = fopen(factory,'w'); assert(fid>=0);
+    fprintf(fid,'%s\n', ...
+        'function object = serialport(port,varargin)', ...
+        'global LEVER_BATCH_TEST_CONTROLLER', ...
+        'assert(string(port)=="MOCK_PORT","Test factory refuses physical ports.");', ...
+        'object = LEVER_BATCH_TEST_CONTROLLER;', ...
+        'end');
+    fclose(fid);
+    addpath(root); addpath(fullfile(root,'tests')); addpath(fixture,'-begin');
+    clear serialport
+    assert(strcmp(which('serialport'),factory),'Temporary mock factory did not take precedence.');
+    LEVER_BATCH_TEST_LOG = struct('Commands',strings(0,1),'StopCommands',0, ...
+        'SerialDeleted',false,'CheckpointTrials',zeros(0,1),'CheckpointRows',zeros(0,1), ...
+        'CheckpointPressRows',zeros(0,1),'AcknowledgedTrials',zeros(0,1));
+    LEVER_BATCH_TEST_CONTROLLER = MockBufferedController(output,failureCommand);
+    settings = struct('taskMode',"TRIAL",'portName',"MOCK_PORT",'baudRate',115200, ...
+        'sessionMinutes',1,'readyTimeout',2,'ackTimeout',1,'serialStallGraceSeconds',1, ...
+        'saveResults',true,'outFileBase',"test",'activeLevers',"LEVER2", ...
+        'trialSeconds',1,'interTrialSeconds',0,'buzzerSeconds',0,'buzzerFrequencyHz',4000, ...
+        'videoFolder',string(output),'mouseID',"mock",'recordVideo',false, ...
+        'showVideoPreview',false,'videoAdaptor',"unused",'videoDevice',1, ...
+        'videoFormat',"unused",'cameraFrameRate',"",'savedVideoFrameRate',113, ...
+        'maxWaterDeliveries',2);
+    if ~isempty(windowCase)
+        settings.taskMode = "WINDOW"; settings.activeLevers = "LEVER1";
+        settings.trialSeconds = windowCase.trialSeconds;
+        settings.windowStartRangeSeconds = windowCase.windowStartRangeSeconds;
+        settings.activeWindowLengthRangeSeconds = windowCase.activeWindowLengthRangeSeconds;
+        settings.windowPreset = windowCase.windowPreset; settings.randomSeed = 1;
+    end
+    requestedStop = false;
+    settings.ShouldStopFcn = @shouldStop;
+    settings.StatusFcn = @recordStatus;
+    lastwarn('');
+    transcript = evalc('[results,events,session] = runBufferedLeverSession(settings);');
+    [warningText,~] = lastwarn;
+    forbidden = ["already-destroyed","already destroyed", ...
+        "error while executing handle class delete method", "error while executing cleanup"];
+    assert(~any(contains(lower(string(transcript)),forbidden)), ...
+        'Cleanup accessed an already-destroyed workspace.');
+    assert(~any(contains(lower(string(warningText)),forbidden)));
+    assert(LEVER_BATCH_TEST_LOG.SerialDeleted,'Session serial object was not released.');
+    assert(LEVER_BATCH_TEST_LOG.StopCommands>=1,'Session did not connect stopped.');
+    saved = load(session.MatFile);
+    assert(~isfield(saved.settings,'ShouldStopFcn') && ~isfield(saved.settings,'StatusFcn'));
+    assert(~isfield(saved.session.Settings,'ShouldStopFcn') && ~isfield(saved.session.Settings,'StatusFcn'));
+    if ~isempty(windowCase)
+        expectedPreset = windowCase.windowPreset;
+        canonical = leverWindowPreset(expectedPreset,windowCase.trialSeconds);
+        if ~isequal(canonical.windowStartRangeSeconds,windowCase.windowStartRangeSeconds) || ...
+                ~isequal(canonical.activeWindowLengthRangeSeconds,windowCase.activeWindowLengthRangeSeconds)
+            expectedPreset = "Custom";
+        end
+        assert(saved.settings.activeLevers=="LEVER1" && saved.session.Settings.activeLevers=="LEVER1");
+        assert(saved.settings.windowPreset==expectedPreset && saved.sessionWindowPreset==expectedPreset);
+        assert(isequal(saved.sessionWindowStartRangeSeconds,windowCase.windowStartRangeSeconds));
+        assert(isequal(saved.sessionWindowLengthRangeSeconds,windowCase.activeWindowLengthRangeSeconds));
+        assert(any(LEVER_BATCH_TEST_LOG.Commands=="SET_ACTIVE,LEVER1"));
+        assert(all(saved.results.ActiveLevers=="LEVER1"));
+    end
+    if stopAt=="BEFORE_START"
+        assert(session.StopReason=="User stop" && strlength(session.Error)==0);
+        assert(~any(LEVER_BATCH_TEST_LOG.Commands=="START") && isempty(results));
+        assert(isempty(LEVER_BATCH_TEST_LOG.AcknowledgedTrials));
+    elseif stopAt=="AFTER_START"
+        assert(session.StopReason=="User stop" && strlength(session.Error)==0);
+        assert(height(results)==1 && height(events)==2);
+        assert(isequal(LEVER_BATCH_TEST_LOG.AcknowledgedTrials,1));
+        assert(~any(startsWith(LEVER_BATCH_TEST_LOG.Commands,"CONTINUE")));
+    elseif failureCommand==""
+        assert(strlength(session.Error)==0,'Actual runner failed: %s',session.Error);
+        assert(height(results)==2 && height(events)==4);
+        assert(isequal(LEVER_BATCH_TEST_LOG.AcknowledgedTrials,[1;2]));
+        assert(isequal(LEVER_BATCH_TEST_LOG.CheckpointRows,[1;2]));
+        assert(isequal(LEVER_BATCH_TEST_LOG.CheckpointPressRows,[2;4]));
+        assert(numel(saved.trialBatches)==2 && numel(saved.trialInfo)==2);
+        assert(saved.stopAcknowledged && saved.session.StopAcknowledged);
+        assert(contains(string(fileread(fullfile(session.OutputFolder,'serial.log'))), ...
+            "E (254792) TUSB:BCD: Unknown Condition"),'Bridge diagnostic must remain in the serial log.');
+        fprintf('Two-trial actual-runner test passed.\n');
+    else
+        assert(contains(session.Error,"INJECTED_READOUT_FAILURE"),'Injected error was not preserved.');
+        assert(isempty(LEVER_BATCH_TEST_LOG.AcknowledgedTrials), ...
+            'Malformed/partial trial data was acknowledged.');
+        assert(~any(startsWith(LEVER_BATCH_TEST_LOG.Commands,"CONTINUE")), ...
+            'Runner continued after a failed readout.');
+        fprintf('Injected partial-readout/no-ACK/cleanup test passed.\n');
+    end
+    function yes = shouldStop()
+        yes = requestedStop;
+    end
+    function recordStatus(message)
+        if stopAt=="BEFORE_START" && startsWith(message,"Connecting")
+            requestedStop = true;
+        elseif stopAt=="AFTER_START" && startsWith(message,"Trial 1: recording")
+            requestedStop = true;
+        end
+    end
+end
+function releaseFixture(oldPath,fixture)
+    global LEVER_BATCH_TEST_CONTROLLER LEVER_BATCH_TEST_LOG
+    try
+        if ~isempty(LEVER_BATCH_TEST_CONTROLLER) && isvalid(LEVER_BATCH_TEST_CONTROLLER)
+            delete(LEVER_BATCH_TEST_CONTROLLER);
+        end
+    catch
+    end
+    LEVER_BATCH_TEST_CONTROLLER = [];
+    LEVER_BATCH_TEST_LOG = [];
+    path(oldPath); clear serialport
+    if isfolder(fixture), rmdir(fixture,'s'); end
+end
