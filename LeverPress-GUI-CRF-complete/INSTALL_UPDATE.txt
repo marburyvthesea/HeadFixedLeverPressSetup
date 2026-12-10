@@ -1,0 +1,24 @@
+Install the complete cued continuous-reinforcement update
+
+Follow START_HERE_COMPLETE.txt. Extract into a NEW folder and keep the current
+working GUI. Upload the new folder's single unified
+leverTaskControllerWindow/leverTaskControllerWindow.ino once, then run
+leverTaskGUI from the folder containing every helper.
+
+The included sketch retains the latest 250 ms pulse and all seven task modes.
+Choose Continuous reinforcement + buzzer for immediate availability at each
+buzzer, immediate reward on a fresh active-lever press, then an adjustable
+pause after the water pulse. The default pause is 1 second and can be edited.
+There is no random arming wait or trial deadline in this task.
+
+Defaults are 100 rewards, 40 minutes and a 0.5-second 4 kHz cue. The output
+folder defaults to D:\Data\JJM\HeadFixedLeverPress. Readout/saving can extend
+the minimum pause. Both levers are timestamped while armed; pulse/pause
+presses are ignored. Manual lever selection and CSV lookup remain available.
+
+All existing trial designs, omission limits, video, priming and Globus
+controls remain included. See CRF_PROTOCOL.md, GUI.md and VERIFICATION.md.
+MATLAB tests are included but have not been executed in this environment.
+The repository folder is LeverPress-GUI-CRF-complete on
+experiment/buffered-trial-logging. Keep MATLAB Current Folder there when using
+this version; its single unified sketch runs every task.

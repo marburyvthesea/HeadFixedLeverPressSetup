@@ -11,7 +11,7 @@ assert(string(task.Value)=="");
 assert(isscalar(byTag(fig,'useMouseLeverCSV')) && isscalar(byTag(fig,'globusTransfers')));
 
 task.Value = 'RI'; changed(task);
-assert(value(fig,'riMeanIntervalSeconds')==30 && value(fig,'trialSeconds')==120);
+assert(value(fig,'riMeanIntervalSeconds')==15 && value(fig,'trialSeconds')==90);
 assert(strlength(string(value(fig,'randomSeed')))==0);
 assert(isempty(findall(fig,'Tag','windowPreset')), ...
     'RI must not use the random-active-window preset controls.');

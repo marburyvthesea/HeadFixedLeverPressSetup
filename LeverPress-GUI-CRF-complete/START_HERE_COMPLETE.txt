@@ -1,0 +1,37 @@
+Complete lever-task GUI update: continuous reinforcement with a buzzer
+
+1. Finish the active session and close the old GUI and Arduino Serial Monitor.
+2. Extract LeverPress-GUI-CRF-complete.zip into a NEW folder. Keep all MATLAB
+   helpers together and keep your working RI/omission GUI folders intact.
+3. Open leverTaskControllerWindow/leverTaskControllerWindow.ino from the new
+   folder in Arduino IDE. It retains the latest supplied 250 ms valve pulse.
+   Check your rig calibration and upload this ONE unified sketch.
+4. Set MATLAB Current Folder to the new folder containing leverTaskGUI.m.
+5. Run leverTaskGUI, connect, then select Continuous reinforcement + buzzer.
+
+One .ino supports all seven tasks: IMMEDIATE, TRIAL, WINDOW, OMISSION, RI, VI
+and CRF. Switching tasks requires no further upload. Existing tasks keep their
+controls, lever selection and press timing.
+
+CRF defaults: 100 rewards, a 40-minute session limit, a 1-second pause after
+valve closure, and a 0.5-second 4 kHz buzzer at each re-arming. The selected
+lever is immediately available at buzzer onset. Its first fresh press earns
+immediate water; there is no random arming wait or trial deadline.
+
+After the reward pulse finishes, the adjustable pause must finish before the
+next cue/availability. Readout and saving can extend this minimum. With the
+250 ms pulse and 1-second pause, the next cue starts at least 1.25 seconds
+after the rewarded press. Held levers require release and a fresh press.
+
+Both levers' press timestamps are saved while armed. Pulse/pause detections
+are ignored and are not timestamped. Stop and the session time limit also end
+an opportunity that is waiting for a press. See CRF_PROTOCOL.md and GUI.md.
+
+Output defaults to D:\Data\JJM\HeadFixedLeverPress. Manual LEVER1/LEVER2/BOTH,
+CSV assignment lookup, VI60/VI80 active-window presets, video, hardware checks,
+priming and optional Globus launchers remain available. The new standalone
+wrapper is runCuedContinuousReinforcementSession.m.
+
+The MATLAB/UI and physical rig must be checked on your local installation.
+See VERIFICATION.md for available test commands and execution status. This is
+a delivered bundle; GitHub publication must be confirmed separately.

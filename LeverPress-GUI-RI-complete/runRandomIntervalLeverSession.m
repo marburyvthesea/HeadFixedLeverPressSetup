@@ -18,14 +18,14 @@ settings = leverTaskDefaults("RI");
 settings.portName = "COM4";
 settings.sessionMinutes = 40;
 settings.activeLevers = "LEVER2";    % "LEVER1", "LEVER2", or "BOTH"
-settings.riMeanIntervalSeconds = 30; % Exponential mean; rate = 1/mean per second
-settings.trialSeconds = 120;        % Trial cap; 4x mean leaves ~1.8% never armed
+settings.riMeanIntervalSeconds = 15; % Exponential mean; rate = 1/mean per second
+settings.trialSeconds = 90;         % Trial cap; 6x mean leaves ~0.25% never armed
 settings.randomSeed = [];          % [] chooses/saves a new seed; integer repeats draws
 settings.maxWaterDeliveries = 100;  % Inf disables reward cap; time limit still applies
 settings.interTrialSeconds = 1;    % Pause after pulse completion or unrewarded trial
 settings.buzzerSeconds = 0.5;
 settings.buzzerFrequencyHz = 4000;
-settings.outFileBase = "RI30_session";
+settings.outFileBase = "RI15_session";
 settings.saveResults = true;        % Required: durable MAT checkpoint before ACK
 
 %% ===================== VIDEO SETTINGS =====================

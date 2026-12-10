@@ -87,7 +87,7 @@ connection or send competing commands from a timer.
 
 Choose **Random interval: buzzer then arm**. Set **Mean arming wait**, **Maximum
 trial duration**, the buzzer, active lever, pause, reward/session limits and seed.
-Defaults are a 30-second mean and 120-second trial cap. A blank seed selects and
+Defaults are a 15-second mean and 90-second trial cap. A blank seed selects and
 saves a new seed; an integer repeats the sequence of draws.
 
 The trial starts with one buzzer and an exponential arming wait. This gives a

@@ -20,7 +20,10 @@ settings = struct('taskMode',taskMode,'portName',"COM4",'baudRate',115200, ...
 if taskMode=="WINDOW", settings.windowPreset = "VI80"; end
 % RI uses an exponential arming wait censored at this trial cap. Draws beyond
 % the cap never arm; the first fresh selected press after arming earns water.
-if taskMode=="RI", settings.trialSeconds = 120; end
+if taskMode=="RI"
+    settings.riMeanIntervalSeconds = 15;
+    settings.trialSeconds = 90;
+end
 % VI is the separately selectable free-running cycle schedule from the remote
 % implementation; its tone starts at an earned press, not at trial onset.
 if taskMode=="VI", settings.sessionMinutes = 60; end

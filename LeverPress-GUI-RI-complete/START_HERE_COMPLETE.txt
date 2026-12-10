@@ -13,7 +13,7 @@ The same .ino supports IMMEDIATE, TRIAL, WINDOW, OMISSION, RI and VI. No upload
 is needed when changing tasks. Copy your COM port, camera/output settings and
 mouse IDs to the new standalone scripts if you use them without the GUI.
 
-RI defaults: exponential mean 30 s, maximum trial duration 120 s, trial-start
+RI defaults: exponential mean 15 s, maximum trial duration 90 s, trial-start
 buzzer 0.5 s. All are editable. Arming is silent. The first fresh active-lever
 press after arming opens water immediately and ends the trial. Early/inactive
 presses never reset timing. Availability persists until collection or the cap.
