@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <meta name="theme-color" content="#ffffff">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Lever Monitor</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/app.css">
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap top">
+      <img width="35" height="35" src="/icon.svg" alt="">
+      <strong>Lever Monitor</strong>
+      <span id="demo" hidden>Demo</span>
+      <span class="spacer"></span>
+      <span id="connection" role="status">Connecting</span>
+      <button id="help" class="circle" aria-label="About this monitor" title="About this monitor">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5m0-9v.5"/></svg>
+      </button>
+    </div>
+  </header>
+  <main class="wrap">
+    <div id="offline" role="alert" class="notice" hidden>Dashboard disconnected. Retrying automatically. Any values shown are from the last update.</div>
+    <section id="empty" class="panel">
+      <svg viewBox="0 0 48 48"><path d="M4 36V12a3 3 0 0 1 3-3h12l5 6h17a3 3 0 0 1 3 3v18a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3Z"/><path d="M13 29h6v-7h7v7h8"/></svg>
+      <h1 id="emptyTitle">Looking for serial.log</h1>
+      <p id="emptyText">Checking the acquisition computer for a session.</p>
+    </section>
+    <div id="dashboard" hidden>
+      <section class="session">
+        <div>
+          <div class="subject">
+            <h1 id="subject"></h1>
+            <span id="state"></span>
+          </div>
+          <p id="task"></p>
+        </div>
+        <div class="recency">
+          <div><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg><span id="last"></span></div>
+          <p id="date"></p>
+        </div>
+      </section>
+
+      <div class="notice" id="warnings" role="alert" hidden></div>
+      <section id="summary" aria-label="Session totals">
+        <div>
+          <div class="metric"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h11M4 18h7"/></svg><span id="units"></span></div>
+          <strong id="completed"></strong><span id="progress"></span>
+        </div>
+        <div>
+          <div class="metric"><svg viewBox="0 0 24 24"><path d="M2 17h6V7h7v10h7"/></svg>Presses</div>
+          <strong id="presses"></strong><span id="pressDetail"></span>
+        </div>
+        <div>
+          <div class="metric"><svg viewBox="0 0 24 24"><path d="M12 2C10 6 5 10 5 15a7 7 0 0 0 14 0c0-5-5-9-7-13Z"/><path d="M9 15a3 3 0 0 0 3 3"/></svg>Rewards</div>
+          <strong id="rewards"></strong><span>Valve commands</span>
+        </div>
+      </section>
+
+      <details id="preview" class="panel" hidden>
+        <summary>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-4v12l-6-4"/></svg>
+          Video preview
+          <span class="spacer"></span><span class="toggle"></span>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </summary>
+        <div class="video-body">
+          <div class="video-stage">
+            <img id="snapshot" alt="Latest frame from the selected session" hidden>
+            <span id="videoMessage">Waiting for a frame…</span>
+          </div>
+          <div class="video-settings">
+            <label>Refresh rate
+              <select id="videoRate">
+                <option value="500">2 per second</option>
+                <option value="1000">1 per second</option>
+                <option value="5000">Every 5 seconds</option>
+              </select>
+            </label>
+            <p id="frameStatus"></p>
+            <p>Snapshots come from the recording and may lag. Close this panel to pause.</p>
+          </div>
+        </div>
+      </details>
+
+      <div class="columns">
+        <section class="panel chart-panel">
+          <div class="heading">
+            <h2 id="chartTitle">Press history</h2>
+            <select id="range" aria-label="History length">
+              <option value="20">Last 20</option>
+              <option value="60">Last 60</option>
+            </select>
+          </div>
+          <div class="legend">
+            <span>Lever 1 <b id="l1"></b></span><span>Lever 2 <b id="l2"></b></span>
+            <small>Session totals</small>
+          </div>
+          <div id="plot">
+            <svg id="chart" role="img" aria-labelledby="chartTitle"></svg>
+            <p id="noData" hidden></p>
+          </div>
+          <div id="inspect">
+            <div id="details"></div>
+            <div class="spacer"></div>
+            <button class="circle" id="back" aria-label="Previous data point">
+              <svg viewBox="0 0 24 24"><path d="m14 6-6 6 6 6"/></svg>
+            </button>
+            <button class="circle" id="forward" aria-label="Next data point">
+              <svg viewBox="0 0 24 24"><path d="m10 6 6 6-6 6"/></svg>
+            </button>
+          </div>
+        </section>
+        <section class="panel events">
+          <div class="heading"><h2>Recent events</h2><button id="expand" aria-expanded="false" aria-controls="events" hidden>Show all</button></div>
+          <ol id="events"></ol>
+        </section>
+      </div>
+      <section class="panel file">
+        <div class="heading"><h2>Session details</h2><span id="transport"></span></div>
+        <dl id="info"></dl>
+        <p id="note"></p>
+      </section>
+    </div>
+    <footer>Read-only monitor <span>·</span> Checks every 2 seconds while open</footer>
+  </main>
+  <dialog id="about" aria-labelledby="aboutTitle">
+    <div class="heading">
+      <h2 id="aboutTitle">Reading the dashboard</h2>
+      <form method="dialog"><button class="circle" aria-label="Close"><svg viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></svg></button></form>
+    </div>
+    <p><b>Connected</b> means this screen can reach the monitor. Only the MATLAB log reports task events. A quiet log can mean a long trial, a delay in writing the file, or an interruption.</p>
+    <p><b>Started</b> means a start was logged without a later stop. A stop confirms the controller acknowledged STOP. It cannot confirm the session files were saved successfully.</p>
+    <p><b>Log span</b> runs from the start record through the last entry or stop. Times use the acquisition computer’s clock.</p>
+    <p><b>Rewards</b> count valve commands. Water flow is not measured. Tap a bar or use the arrows to inspect a single record.</p>
+  </dialog>
+</body>
+</html>
