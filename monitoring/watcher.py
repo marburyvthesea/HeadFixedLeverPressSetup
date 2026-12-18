@@ -2,6 +2,7 @@
 
 import os
 import re
+import secrets
 import stat
 from pathlib import Path
 
@@ -36,6 +37,7 @@ class Watcher:
         self._file = path if path.name.lower() == "serial.log" else None
         self.root = path.parent if self._file else path
         self._identity = None
+        self.recording = None
 
     def _locate(self):
         _checked(self.root, stat.S_ISDIR)
@@ -78,6 +80,7 @@ class Watcher:
         if not resume:
             self._identity = identity
             self._session = Session()
+            self._session_id = secrets.token_hex(12)
             self._offset = 0
             self._header = self._probe = b""
             self._skipping = False
@@ -101,6 +104,7 @@ class Watcher:
                 self._session.feed(text)
 
     def poll(self) -> dict:
+        self.recording = None
         empty = dict(folder=None, mouse=None, modified=None, session=None)
         try:
             path, expected = self._locate()
@@ -117,6 +121,9 @@ class Watcher:
 
         folder = path.parent.name
         match = _FOLDER.fullmatch(folder)
+        if match:
+            # Only the companion file in this GUI session can be previewed.
+            self.recording = (self._session_id, path.with_name(match[1] + "_T.avi"))
         return dict(source="ok", folder=folder, mouse=match[1] if match else None,
                     modified=info.st_mtime, session=self._session.snapshot(),
                     message=self._warning)

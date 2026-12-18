@@ -2,7 +2,7 @@
 
 Watch the latest lever session in a browser on a computer or phone. This standalone folder works with the seven-task MATLAB GUI in [LeverPress-GUI-CRF-complete](../LeverPress-GUI-CRF-complete/). You can copy just the `monitoring` folder to the acquisition computer.
 
-The monitor opens only the existing `serial.log` for reading. It never opens the COM port, sends controller commands, writes session files, or reads video or MAT files. MATLAB, firmware and experiment settings stay unchanged. All web assets are local. No Python packages, database, accounts or cloud service are required.
+The monitor reads `serial.log` and, only with the optional video flag, the matching session AVI. It never opens the COM port or camera, sends controller commands, writes session files, or reads MAT files. MATLAB, firmware and experiment settings stay unchanged. The default dashboard uses only the Python standard library and local web assets.
 
 ## Start on Windows
 
@@ -51,6 +51,23 @@ On macOS or Linux, substitute `python3 monitor.py --open` for `.\start_monitor.c
 - The first visit reads the log from the beginning. Later visits check for new bytes, waiting for a newline before counting a record. It retries missing or unreadable files and resets on a new session, replacement or detected truncation. Use the real local directory. The watcher rejects links and Windows junctions at the selected folder or file.
 - A historical session can appear immediately. Check the mouse, folder and last entry before interpreting the display.
 
+### Optional video preview
+
+1. Select **Record session video** in the existing GUI. **Show live video** by itself does not create a recording.
+2. Double-click **start_monitor_video.cmd** for a local preview, or run the following from this folder in Anaconda Prompt. If you already have a monitor running on the same port, stop just that monitor with **Ctrl+C** first.
+
+~~~bat
+python monitor.py --video --open
+~~~
+
+3. Open **Video preview** in the dashboard. Choose two snapshots per second, one per second, or one every five seconds. Closing the panel or hiding the page pauses that viewer's requests. Starting the regular launcher without `--video` disables the image endpoint entirely.
+
+Preview requires Pillow. If the local AVI check v2 displayed an image, you already have it in that Python environment. Otherwise use `conda install pillow` in the environment you will run the monitor from. The in-memory demo has no recording.
+
+Only `<mouseID>_T.avi` next to the selected `serial.log` in a timestamped GUI folder is eligible. This may be the most recent **completed** session. The reader works with a blank AVI header, skips incomplete JPEGs, and shares up to two samples per second across viewers. It reads a limited window near the end of the file and re-encodes grayscale snapshots up to 480 × 360 in memory. The full recording is never served. A missing or locked video does not stop log updates.
+
+The preview shows the most recent readable frame, which can lag behind the camera. The time shown is when the browser received a snapshot. **No newer frame** measures how long the monitor has seen the same frame, not the actual camera delay. Do not use the preview for behavioral timing or to confirm recording health.
+
 ### iPhone access
 
 By default only the acquisition computer can connect. No network or firewall settings are changed. To listen on one specific trusted network interface, use that computer's actual IPv4 address. For example, if the address is `192.168.1.25`, run the command below and open `http://192.168.1.25:8765/` in Safari from a device that can reach it. Use Safari’s **Share → Add to Home Screen** for a shortcut.
@@ -59,7 +76,11 @@ By default only the acquisition computer can connect. No network or firewall set
 .\start_monitor.cmd --host 192.168.1.25
 ~~~
 
-**Privacy** — The built-in server uses plain HTTP with no authentication. Anyone who can reach its listening address can see mouse IDs, folder names, times and session summaries. Use only on a trusted, access-controlled network. Never expose this port to the public internet. No Tailscale configuration is included.
+**Privacy** — The basic log-only server has no authentication. Anyone who can reach its address can see mouse IDs, folder names, times and session summaries. Never expose the port to the public internet.
+
+For phone video, use a trusted encrypted connection such as an approved Tailscale network. Launch with `python monitor.py --video --host YOUR_PC_VPN_IP`, replacing the last argument with the acquisition PC's actual VPN IPv4 address. Open the printed address in Safari. When video is enabled on a non-loopback address, the whole dashboard requires username `viewer` and the temporary password printed in the monitor console. Restarting the monitor changes the password. Anyone with access and the password can request images even when your own panel is closed.
+
+The browser login uses HTTP Basic authentication. **HTTP alone does not encrypt the password or images.** Keep the service local until you have an encrypted network path. The monitor does not configure Tailscale, port forwarding or firewall rules.
 
 ## Read the display
 

@@ -42,6 +42,7 @@ function render(next) {
     expanded = false;
   }
   data = next;
+  if (!document.hidden) syncVideo(next.video);
   $("demo").hidden = !data.demo;
   $("empty").hidden = Boolean(s);
   $("dashboard").hidden = !s;
@@ -114,6 +115,66 @@ function render(next) {
   ];
   text("note", notes.filter(Boolean).join(" "));
 }
+
+// A response belongs to one log session. Discard in-flight frames on rollover,
+// disconnect, or when the viewer hides the page or closes the video panel.
+let videoSession, videoTimer, videoRequest, frameUrl;
+
+function clearFrame(message) {
+  $("snapshot").hidden = true;
+  $("snapshot").removeAttribute("src");
+  if (frameUrl) URL.revokeObjectURL(frameUrl);
+  frameUrl = null;
+  text("frameStatus", "");
+  $("videoMessage").hidden = false;
+  text("videoMessage", message);
+}
+
+function syncVideo(session, restart = false) {
+  $("preview").hidden = session === undefined;
+  if (!restart && videoSession === session) return;
+  videoSession = session;
+  clearTimeout(videoTimer);
+  videoRequest?.abort();
+  videoRequest = null;
+  clearFrame(session === null ? "Choose a timestamped GUI session folder to preview video." : "Waiting for a frame…");
+  if (session && $("preview").open && !document.hidden) getFrame();
+}
+
+async function getFrame() {
+  const request = new AbortController();
+  videoRequest = request;
+  const deadline = setTimeout(() => request.abort(), 5000);
+  try {
+    const response = await fetch("/api/frame.jpg", {
+      cache: "no-store", signal: request.signal, headers: {"X-Session": videoSession}
+    });
+    if (!response.ok) throw new Error("Preview unavailable");
+    if (response.headers.get("Content-Type") === "image/jpeg") {
+      const blob = await response.blob();
+      if (request !== videoRequest) return;
+      const previous = frameUrl;
+      frameUrl = URL.createObjectURL(blob);
+      $("snapshot").src = frameUrl;
+      $("snapshot").hidden = false;
+      $("videoMessage").hidden = true;
+      if (previous) URL.revokeObjectURL(previous);
+      const seconds = Number(response.headers.get("X-Frame-Unchanged-Seconds"));
+      text("frameStatus", seconds >= 2 ? "No newer frame for " + clock(seconds) :
+        "Received " + new Date().toLocaleTimeString() + " · " + Math.ceil(blob.size / 1024) + " KiB");
+    } else {
+      const result = await response.json();
+      if (request === videoRequest) clearFrame(result.message);
+    }
+  } catch {
+    if (request === videoRequest) clearFrame("Video unavailable. Retrying…");
+  } finally {
+    clearTimeout(deadline);
+    if (request === videoRequest) videoTimer = setTimeout(getFrame, Number($("videoRate").value));
+  }
+}
+
+$("preview").ontoggle = $("videoRate").onchange = () => syncVideo(videoSession, true);
 
 function renderEvents() {
   const events = data.session.recent;
@@ -225,6 +286,7 @@ async function refresh() {
     text("connection", "Connected");
     $("connection").className = "online";
   } catch {
+    syncVideo(undefined);
     $("offline").hidden = false;
     text("connection", "Offline");
     $("connection").className = "offline";
@@ -240,7 +302,10 @@ async function refresh() {
   }
 }
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) clearTimeout(timer);
+  if (document.hidden) {
+    clearTimeout(timer);
+    syncVideo(undefined);
+  }
   else refresh();
 });
 refresh();
